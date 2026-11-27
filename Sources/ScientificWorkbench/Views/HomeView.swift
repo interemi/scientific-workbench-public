@@ -157,7 +157,7 @@ struct HomeView: View {
       if let error = store.firstRunExampleError {
         Label(error, systemImage: "exclamationmark.triangle")
           .font(.caption)
-          .foregroundStyle(.orange)
+          .foregroundStyle(.primary)
       }
     }
     .padding(18)

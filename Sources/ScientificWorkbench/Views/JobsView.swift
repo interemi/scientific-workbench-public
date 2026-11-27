@@ -223,7 +223,7 @@ struct JobsView: View {
       if let error = store.jobHistorySaveError {
         Label(error, systemImage: "exclamationmark.triangle")
           .font(.caption)
-          .foregroundStyle(.orange)
+          .foregroundStyle(.primary)
           .padding(.horizontal, 16)
           .accessibilityIdentifier("jobs.history-save-error")
       }
@@ -243,7 +243,7 @@ struct JobsView: View {
             .font(.caption)
           }
         }
-        .foregroundStyle(.orange)
+        .foregroundStyle(.primary)
         .padding(.horizontal, 16)
       }
 
@@ -434,7 +434,7 @@ struct JobDetailView: View {
           let bytes = message.utf8.prefix(2_048)
           let summary = String(decoding: bytes, as: UTF8.self)
           Text(bytes.endIndex == message.utf8.endIndex ? summary : summary + "…")
-            .foregroundStyle((job.status == .blocked || job.status == .timedOut) ? .orange : .red)
+            .foregroundStyle(.primary)
             .textSelection(.enabled)
         }
 

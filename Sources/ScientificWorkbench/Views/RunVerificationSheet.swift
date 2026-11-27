@@ -26,7 +26,7 @@ struct RunVerificationSheet: View {
                   Text(verbatim: check.subject).font(.subheadline.weight(.semibold))
                   Spacer()
                   Text(verbatim: check.status.rawValue)
-                    .foregroundStyle(check.status == .matches ? Color.secondary : Color.orange)
+                    .foregroundStyle(check.status == .matches ? Color.secondary : Color.primary)
                 }
                 Text(verbatim: check.detail).foregroundStyle(.secondary)
               }

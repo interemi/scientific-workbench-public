@@ -303,7 +303,7 @@ struct GuidedCapabilityControls: View {
         systemImage: canRun ? "checkmark.circle" : "exclamationmark.triangle"
       )
       .font(.caption)
-      .foregroundStyle(canRun ? Color.secondary : Color.orange)
+      .foregroundStyle(canRun ? Color.secondary : Color.primary)
 
       Spacer()
 

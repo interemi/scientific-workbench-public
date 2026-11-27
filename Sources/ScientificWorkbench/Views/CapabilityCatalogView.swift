@@ -135,8 +135,8 @@ struct CapabilityCatalogView: View, Equatable {
       }
 
       if let error = presentation.registryError {
-        Text(error)
-          .foregroundStyle(.red)
+        Label(error, systemImage: "exclamationmark.octagon")
+          .foregroundStyle(.primary)
           .padding(.horizontal, 16)
       }
 
@@ -373,7 +373,7 @@ struct CapabilityDetailPanel: View {
                 if capability.appReadiness == .cliOnly || capability.appReadiness == .notApplicableToApp {
                   Text("CLI route: review docs/CAPABILITY_SETUP_MATRIX.md and the owning skill's --help before using advanced parameters.")
                     .font(.callout)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.primary)
                 }
               }
             }
@@ -593,7 +593,7 @@ struct CapabilityDetailPanel: View {
         systemImage: canRun(capability) ? "checkmark.circle" : "exclamationmark.triangle"
       )
       .font(.caption)
-      .foregroundStyle(canRun(capability) ? Color.secondary : Color.orange)
+      .foregroundStyle(canRun(capability) ? Color.secondary : Color.primary)
 
       Spacer()
 
@@ -637,7 +637,7 @@ struct CapabilityDetailPanel: View {
       if let error = store.firstRunExampleError {
         Label(error, systemImage: "exclamationmark.triangle")
           .font(.caption)
-          .foregroundStyle(.orange)
+          .foregroundStyle(.primary)
       }
     }
   }
