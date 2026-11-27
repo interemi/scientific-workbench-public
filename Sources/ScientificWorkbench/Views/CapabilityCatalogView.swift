@@ -587,58 +587,78 @@ struct CapabilityDetailPanel: View {
   }
 
   private func runFooter(_ capability: CapabilityEntry) -> some View {
-    HStack {
-      Label(
-        runReadinessMessage(for: capability),
-        systemImage: canRun(capability) ? "checkmark.circle" : "exclamationmark.triangle"
-      )
-      .font(.caption)
-      .foregroundStyle(canRun(capability) ? Color.secondary : Color.primary)
-
-      Spacer()
-
-      Button {
-        let approval: RunApproval? = requiresAccessConfirmation(capability) && accessConfirmed ? .capabilityAccess : nil
-        Task {
-          await store.run(capability: capability, rawArguments: rawArguments, appliedApproval: approval)
+    VStack(alignment: .leading, spacing: 8) {
+      ViewThatFits(in: .horizontal) {
+        HStack {
+          runReadinessLabel(capability)
+          Spacer()
+          runActions(capability)
         }
-      } label: {
-        Label(
-          capability.appReadiness == .cliOnly || capability.appReadiness == .notApplicableToApp
-            ? "Run CLI Route" : "Run Capability",
-          systemImage: "play.fill"
-        )
-      }
-      .buttonStyle(.borderedProminent)
-      .disabled(!canRun(capability))
-
-      if store.canCancelActiveRun {
-        Button(role: .cancel) {
-          store.cancelActiveRun()
-        } label: {
-          Label(store.isCancellationRequested ? "Cancelling..." : "Cancel", systemImage: "xmark.circle")
-        }
-        .disabled(store.isCancellationRequested)
-      }
-
-      if let kind = syntheticExampleKind(for: capability) {
-        Button("Prepare Synthetic Example") {
-          if !store.inputPaths.isEmpty,
-             store.inputPaths != store.preparedFirstRunExample?.inputPaths {
-            pendingExampleKind = kind
-            isReplacingInputSelection = true
-          } else {
-            prepareSyntheticExample(kind)
+        VStack(alignment: .leading, spacing: 8) {
+          runReadinessLabel(capability)
+          ViewThatFits(in: .horizontal) {
+            HStack { runActions(capability) }
+            VStack(alignment: .leading) { runActions(capability) }
           }
         }
-        .disabled(store.hasActiveOperation)
-        .accessibilityIdentifier("capability.prepare-example")
       }
+
       if let error = store.firstRunExampleError {
         Label(error, systemImage: "exclamationmark.triangle")
           .font(.caption)
           .foregroundStyle(.primary)
       }
+    }
+  }
+
+  private func runReadinessLabel(_ capability: CapabilityEntry) -> some View {
+    let ready = canRun(capability)
+    return Label(
+      runReadinessMessage(for: capability),
+      systemImage: ready ? "checkmark.circle" : "exclamationmark.triangle"
+    )
+    .font(.caption)
+    .foregroundStyle(ready ? Color.secondary : Color.primary)
+  }
+
+  @ViewBuilder
+  private func runActions(_ capability: CapabilityEntry) -> some View {
+    Button {
+      let approval: RunApproval? = requiresAccessConfirmation(capability) && accessConfirmed ? .capabilityAccess : nil
+      Task {
+        await store.run(capability: capability, rawArguments: rawArguments, appliedApproval: approval)
+      }
+    } label: {
+      Label(
+        capability.appReadiness == .cliOnly || capability.appReadiness == .notApplicableToApp
+          ? "Run CLI Route" : "Run Capability",
+        systemImage: "play.fill"
+      )
+    }
+    .buttonStyle(.borderedProminent)
+    .disabled(!canRun(capability))
+
+    if store.canCancelActiveRun {
+      Button(role: .cancel) {
+        store.cancelActiveRun()
+      } label: {
+        Label(store.isCancellationRequested ? "Cancelling..." : "Cancel", systemImage: "xmark.circle")
+      }
+      .disabled(store.isCancellationRequested)
+    }
+
+    if let kind = syntheticExampleKind(for: capability) {
+      Button("Prepare Synthetic Example") {
+        if !store.inputPaths.isEmpty,
+           store.inputPaths != store.preparedFirstRunExample?.inputPaths {
+          pendingExampleKind = kind
+          isReplacingInputSelection = true
+        } else {
+          prepareSyntheticExample(kind)
+        }
+      }
+      .disabled(store.hasActiveOperation)
+      .accessibilityIdentifier("capability.prepare-example")
     }
   }
 
