@@ -135,6 +135,7 @@ actor ProcessRunner {
   static let defaultMaximumTemporaryOutputBytesPerStream = 256 * 1024 * 1024
 
   private var activeProcesses: [UUID: ProcessGroupProcess] = [:]
+  private var cancelledProcesses: Set<UUID> = []
   private var cancellationGeneration: UInt64 = 0
   private var isShuttingDown = false
   private var pendingRuns = 0
@@ -160,7 +161,11 @@ actor ProcessRunner {
 
   func cancelAll() async {
     cancellationGeneration &+= 1
-    for process in activeProcesses.values {
+    let running = activeProcesses.filter { _, process in
+      (try? process.poll()) == true || process.groupIsAlive()
+    }
+    cancelledProcesses.formUnion(running.keys)
+    for process in running.values {
       await stop(process)
     }
   }
@@ -176,7 +181,8 @@ actor ProcessRunner {
     _ command: ProcessCommand,
     retainingLogs archive: RunLogArchive? = nil,
     onInterrupted: (@Sendable (InterruptedProcessOutput) async -> Void)? = nil,
-    cancellationRequested: (@Sendable () async -> Bool)? = nil
+    cancellationRequested: (@Sendable () async -> Bool)? = nil,
+    onProcessExit: (@Sendable () async -> Void)? = nil
   ) async throws -> ProcessResult {
     let generation = cancellationGeneration
     let shouldCancel = await cancellationRequested?() == true
@@ -230,7 +236,10 @@ actor ProcessRunner {
       standardError: stderrHandle
     )
     activeProcesses[processID] = process
-    defer { activeProcesses[processID] = nil }
+    defer {
+      activeProcesses[processID] = nil
+      cancelledProcesses.remove(processID)
+    }
     let timeoutSeconds = command.timeoutSeconds ?? defaultTimeoutSeconds
     let deadline = timeoutSeconds > 0 ? startedAt.addingTimeInterval(timeoutSeconds) : nil
 
@@ -265,17 +274,21 @@ actor ProcessRunner {
     } catch {
       await stop(process)
       activeProcesses[processID] = nil
+      await onProcessExit?()
       if archive != nil || onInterrupted != nil {
         let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
         await onInterrupted?(InterruptedProcessOutput(
-          stdout: capture.stdout.text, stderr: capture.stderr.text, retainedLogs: capture.retainedLogs
+          stdout: capture.stdout.text, stderr: capture.stderr.text, retainedLogs: capture.retainedLogs,
+          logRetentionFailures: capture.logRetentionFailures
         ))
       }
       throw error
     }
 
     let finishedAt = Date()
+    let wasCancelled = cancelledProcesses.contains(processID)
     activeProcesses[processID] = nil
+    await onProcessExit?()
     let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
     return ProcessResult(
       exitCode: process.terminationStatus ?? 1,
@@ -287,19 +300,24 @@ actor ProcessRunner {
       stderrTotalBytes: capture.stderr.totalBytes,
       stdoutWasTruncated: capture.stdout.wasTruncated,
       stderrWasTruncated: capture.stderr.wasTruncated,
-      retainedLogs: capture.retainedLogs
+      retainedLogs: capture.retainedLogs,
+      logRetentionFailures: capture.logRetentionFailures,
+      wasCancelled: wasCancelled
     )
   }
 
   private func captureOutput(
     stdoutURL: URL, stderrURL: URL, archive: RunLogArchive?
-  ) async -> (stdout: BoundedProcessOutput, stderr: BoundedProcessOutput, retainedLogs: Set<RunLogStream>) {
+  ) async -> (
+    stdout: BoundedProcessOutput, stderr: BoundedProcessOutput,
+    retainedLogs: Set<RunLogStream>, logRetentionFailures: Set<RunLogStream>
+  ) {
     let excerptLimit = maximumCapturedOutputBytes
     guard let archive else {
       return (
         BoundedProcessOutput.read(at: stdoutURL, maximumBytes: excerptLimit) ?? .empty,
         BoundedProcessOutput.read(at: stderrURL, maximumBytes: excerptLimit) ?? .empty,
-        []
+        [], []
       )
     }
     let secrets = await archive.currentSecrets()
@@ -318,9 +336,15 @@ actor ProcessRunner {
       if stdout != nil { retained.insert(.stdout) }
       if stderr != nil { retained.insert(.stderr) }
       return (
-        stdout ?? Self.retentionFailure(at: stdoutURL),
-        stderr ?? Self.retentionFailure(at: stderrURL),
-        retained
+        stdout ?? archive.fallbackExcerpt(
+          from: stdoutURL, stream: .stdout, maximumInputBytes: inputLimit,
+          maximumExcerptBytes: excerptLimit, additionalSecrets: secrets
+        ) ?? Self.retentionFailure(at: stdoutURL),
+        stderr ?? archive.fallbackExcerpt(
+          from: stderrURL, stream: .stderr, maximumInputBytes: inputLimit,
+          maximumExcerptBytes: excerptLimit, additionalSecrets: secrets
+        ) ?? Self.retentionFailure(at: stderrURL),
+        retained, Set([.stdout, .stderr]).subtracting(retained)
       )
     }.value
   }
@@ -495,6 +519,7 @@ struct InterruptedProcessOutput: Sendable {
   let stdout: String
   let stderr: String
   let retainedLogs: Set<RunLogStream>
+  var logRetentionFailures: Set<RunLogStream> = []
 }
 
 enum ProcessRunnerError: LocalizedError, Equatable {

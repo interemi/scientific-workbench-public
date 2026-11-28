@@ -64,6 +64,11 @@ APP_READINESS_SETS = {
     "appReadyPartialCapabilityIDs": "app_ready_partial",
 }
 APP_READINESS_LABELS = {"app_ready", *APP_READINESS_SETS.values()}
+READINESS_SUMMARY_STARTS = {
+    README_DOC: r"^The (\d+) catalogued routes have different readiness levels:",
+    CAPABILITY_MATRIX_DOC: r"\bOf the (\d+) rows,",
+    PRODUCT_ROADMAP_DOC: r"\[capability setup matrix\]\(CAPABILITY_SETUP_MATRIX\.md\) currently classifies (\d+)\s+user-facing routes as",
+}
 
 
 def fail(message: str) -> None:
@@ -107,9 +112,14 @@ def check_readiness_summary(path: Path, expected: dict[str, int]) -> None:
     if not path.is_file():
         fail(f"missing readiness summary document: {path.relative_to(ROOT)}")
     document = path.read_text(encoding="utf-8")
+    summary_start = re.search(READINESS_SUMMARY_STARTS[path], document, re.MULTILINE)
+    if summary_start is None:
+        fail(f"missing readiness summary in {path.relative_to(ROOT)}")
+    require_equal(f"readiness total in {path.relative_to(ROOT)}", int(summary_start[1]), sum(expected.values()))
+    counts_sentence = document[summary_start.end():].partition(".")[0]
     matches = re.findall(
         r"\b(\d+)(?:\s+are)?\s+`(app_ready|app_ready_partial|blocked_optional|cli_only|not_applicable_to_app)`",
-        document,
+        counts_sentence,
     )
     if len(matches) != len(APP_READINESS_LABELS):
         fail(f"readiness counts are missing or duplicated in {path.relative_to(ROOT)}")
@@ -252,7 +262,8 @@ def main(argv: list[str] | None = None) -> int:
             fail(f"missing app-readiness label in capability matrix: {capability_id}")
         matrix_readiness[capability_id] = access_cell.rsplit("; ", 1)[-1]
     require_equal("per-capability app-readiness labels", matrix_readiness, expected_readiness)
-    readiness_counts = dict(Counter(expected_readiness.values()))
+    counts = Counter(expected_readiness.values())
+    readiness_counts = {label: counts[label] for label in sorted(APP_READINESS_LABELS)}
     for path in (CAPABILITY_MATRIX_DOC, README_DOC, PRODUCT_ROADMAP_DOC):
         check_readiness_summary(path, readiness_counts)
     for entry in user_entries:

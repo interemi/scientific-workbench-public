@@ -177,7 +177,9 @@ struct SettingsView: View {
             Text(provider.title).tag(provider)
           }
         }
-        Text("Ollama is configured in Local AI Setup above. OpenAI, Grok/xAI, and Gemini remain optional cloud providers; their credentials are saved in Keychain when used. Gemini currently uses an API key: OAuth is not implemented and Scientific Workbench does not store OAuth tokens.")
+        Text(store.credentialsAreSessionOnly
+          ? "This isolated session keeps API keys in memory until it closes."
+          : "OpenAI, Grok/xAI, and Gemini are optional cloud providers. Save Connections stores their API keys in Keychain.")
           .font(.caption)
           .foregroundStyle(.secondary)
 

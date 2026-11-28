@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum RunApproval: String, Codable, Sendable {
@@ -32,6 +33,8 @@ struct JobRunProvenance: Codable, Sendable {
     let id: String
     let fingerprint: RunFileFingerprint
     let commandReference: String?
+    // Optional in schema 1 for compatibility with earlier run evidence.
+    var relativePathSHA256: String? = nil
   }
 
   enum Limit: String, Codable, Sendable {
@@ -234,7 +237,8 @@ struct RunProvenanceService {
     let outputs = zip(sortedOutputs, Self.fingerprints(sortedOutputs)).enumerated().map { index, item in
       let (url, digest) = item
       return JobRunProvenance.Output(
-        id: "output-\(index + 1)", fingerprint: digest, commandReference: start.runLocations[url]
+        id: "output-\(index + 1)", fingerprint: digest, commandReference: start.runLocations[url],
+        relativePathSHA256: Self.outputPathDigest(url, under: root)
       )
     }
     let fingerprints = inputs.flatMap { [$0.before, $0.after] } + outputs.map(\.fingerprint)
@@ -333,6 +337,13 @@ struct RunProvenanceService {
         && url != root.appendingPathComponent(RunReplayComparison.filename)
         && !inputs.contains(url) && !attachedDirectories.contains { isInside(url, root: $0) }
     }.sorted { $0.path < $1.path }
+  }
+
+  static func outputPathDigest(_ url: URL, under root: URL) -> String? {
+    let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+    guard url.path.hasPrefix(prefix) else { return nil }
+    let path = url.path.dropFirst(prefix.count)
+    return SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
   private static func commandSummary(start: Start, root: URL) -> ToolEnvelope? {

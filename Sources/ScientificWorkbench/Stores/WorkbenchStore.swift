@@ -265,6 +265,7 @@ final class WorkbenchStore: ObservableObject {
   private let documentWorkflowService = DocumentWorkflowService()
   private let firstRunExampleService = FirstRunExampleService()
   private let firstRunExampleLibraryRoot: URL
+  private let isolatedPersistenceDirectory: URL?
   private let filesystemSafetyPolicy: FilesystemSafetyPolicy
   private let runDirectoryFactory = RunDirectoryFactory()
   private let legacyReportProjectStagingService = LegacyReportProjectStagingService()
@@ -291,6 +292,7 @@ final class WorkbenchStore: ObservableObject {
   private var pendingOllamaModelDownloadID: UUID?
   private var codexBridgeTask: Task<String, Error>?
   private var jobHistoryRestore: Task<Void, Never>?
+  private var restoredHistoryChanges: (url: URL, changes: [JobHistoryStore.RestoredChange])?
   private var jobHistoryWrite: (id: UUID, task: Task<Result<Void, Error>, Never>)?
   @Published private(set) var isPreparingToQuit = false
 
@@ -303,6 +305,7 @@ final class WorkbenchStore: ObservableObject {
     credentialStore: any CloudCredentialStoring = KeychainCredentialStore(),
     filesystemSafetyPolicy: FilesystemSafetyPolicy = FilesystemSafetyPolicy(),
     firstRunExampleLibraryRoot: URL? = nil,
+    isolatedPersistenceDirectory: URL? = nil,
     ollamaSetupService: OllamaSetupService? = nil,
     environmentCheckLifetime: Duration = .seconds(600)
   ) {
@@ -315,6 +318,7 @@ final class WorkbenchStore: ObservableObject {
     self.ollamaSetupService = ollamaSetupService ?? OllamaSetupService(runner: supportRunner)
     self.environmentCheckLifetime = environmentCheckLifetime
     self.credentialStore = credentialStore
+    self.isolatedPersistenceDirectory = isolatedPersistenceDirectory
     self.aiConnectionService = AIConnectionService(client: cloudAIClient)
     self.filesystemSafetyPolicy = filesystemSafetyPolicy
     self.firstRunExampleLibraryRoot = firstRunExampleLibraryRoot
@@ -1539,7 +1543,7 @@ final class WorkbenchStore: ObservableObject {
     defer { enableRestrictedStepsForLaunchAutomation = previousRestrictedStepOverride }
 
     selectedSection = .agent
-    if let outputRootPath = options.outputRootPath {
+    if options.persistentIsolatedSessionName == nil, let outputRootPath = options.outputRootPath {
       self.outputRootPath = outputRootPath
     }
     if let mode = options.mode {
@@ -1618,9 +1622,13 @@ final class WorkbenchStore: ObservableObject {
       }
       credentialSaveFailed = !failures.isEmpty
       if failures.isEmpty {
-        credentialSaveMessage = edited.isEmpty
-          ? "Connection settings saved. Stored API keys were unchanged."
-          : "Connection settings and edited API keys saved to Keychain."
+        if edited.isEmpty {
+          credentialSaveMessage = "Connection settings saved. Stored API keys were unchanged."
+        } else if credentialsAreSessionOnly {
+          credentialSaveMessage = "Connection settings saved. Edited API keys are kept only in this app session."
+        } else {
+          credentialSaveMessage = "Connection settings and edited API keys saved to Keychain."
+        }
       } else {
         let names = failures.map(\.title).joined(separator: ", ")
         credentialSaveMessage = "Could not save API keys for \(names) to Keychain. Unsaved edits remain only in this app session; retry Save Connections before closing the app."
@@ -1629,6 +1637,8 @@ final class WorkbenchStore: ObservableObject {
     }
     return true
   }
+
+  var credentialsAreSessionOnly: Bool { credentialStore is SessionCloudCredentialStore }
 
   func reloadJobHistory() {
     guard !isPreparingToQuit, !isRestoringJobHistory, !isSavingJobHistory, !hasActiveJob else { return }
@@ -1639,7 +1649,7 @@ final class WorkbenchStore: ObservableObject {
     guard !isPreparingToQuit, !isRestoringJobHistory, !isSavingJobHistory,
           !hasActiveJob, !isRunningAgentWorkflow else { return }
     let url = jobHistoryURL
-    if await persistJobHistory([]), jobHistoryURL == url {
+    if await persistJobHistory(), jobHistoryURL == url {
       installRestoredJobHistory([])
     }
   }
@@ -2332,11 +2342,6 @@ final class WorkbenchStore: ObservableObject {
       firstRunExampleError = "Set up the bundled skills before preparing this example."
       return
     }
-    guard ensureOutputRootWriteApproved(inputPaths: []) else {
-      firstRunExampleError = agentStatusMessage
-      return
-    }
-
     let exampleParent = firstRunExampleLibraryRoot
     let output = canonicalFilesystemURL(outputRootPath)
     let examples = canonicalFilesystemURL(exampleParent.path)
@@ -2357,6 +2362,7 @@ final class WorkbenchStore: ObservableObject {
       )
       preparedFirstRunExample = prepared
       inputPaths = prepared.inputPaths
+      setCapabilityArgumentDraft("", for: kind.capabilityID)
       capabilityCatalogMode = kind.catalogMode
       selectedCapabilityID = kind.capabilityID
       searchText = kind.capabilityID
@@ -2367,21 +2373,16 @@ final class WorkbenchStore: ObservableObject {
   }
 
   func canPrepareMixedDataFollowUp(for job: JobRecord) -> Bool {
-    guard job.capabilityID == "document_intake_workbench",
-          job.status == .succeeded,
-          job.requestInputPaths.count == 1,
-          capabilities.contains(where: { $0.id == "cross_domain_data_workbench" }) else {
-      return false
-    }
-    var isDirectory = ObjCBool(false)
-    return FileManager.default.fileExists(
-      atPath: job.requestInputPaths[0], isDirectory: &isDirectory
-    ) && isDirectory.boolValue
+    job.capabilityID == "document_intake_workbench" && job.status == .succeeded
+      && capabilities.contains(where: { $0.id == "cross_domain_data_workbench" })
+      && effectiveMixedDataFolder(in: job) != nil
   }
 
   func prepareMixedDataFollowUp(for job: JobRecord) {
-    guard canPrepareMixedDataFollowUp(for: job), !hasActiveJob else { return }
-    inputPaths = job.requestInputPaths
+    guard canPrepareMixedDataFollowUp(for: job), !hasActiveJob,
+          let folder = effectiveMixedDataFolder(in: job) else { return }
+    inputPaths = [folder]
+    setCapabilityArgumentDraft("", for: "cross_domain_data_workbench")
     searchText = "cross_domain_data_workbench"
     openOptionalCapability("cross_domain_data_workbench")
   }
@@ -2413,12 +2414,48 @@ final class WorkbenchStore: ObservableObject {
       "document_intake_workbench", "cross_domain_data_workbench"
     ]
     guard relatedCapabilities.contains(job.capabilityID),
-          !job.requestInputPaths.isEmpty else { return [] }
-    return jobs.filter {
+          let folder = effectiveMixedDataFolder(in: job) else { return [] }
+    let related = jobs.filter {
       $0.id != job.id
         && relatedCapabilities.contains($0.capabilityID)
-        && $0.requestInputPaths == job.requestInputPaths
+        && effectiveMixedDataFolder(in: $0).map(FilesystemPath.canonicalURL) == FilesystemPath.canonicalURL(folder)
     }
+    if let partner = related.first(where: { $0.capabilityID != job.capabilityID && $0.status == .succeeded }) {
+      return [partner] + related.filter { $0.id != partner.id }
+    }
+    return related
+  }
+
+  private func effectiveMixedDataFolder(in job: JobRecord) -> String? {
+    guard job.requestInputPaths.count == 1, let attachment = job.requestInputPaths.first,
+          let raw = try? ShellWords.split(job.requestRawArguments) else { return nil }
+    let parent = FilesystemPath.canonicalURL(attachment)
+    guard (try? parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+    if raw.isEmpty { return attachment }
+
+    let valueOptions: Set<String> = job.capabilityID == "document_intake_workbench"
+      ? ["--max-files", "--output-dir", "--summary-json", "--manifest-json"]
+      : ["--sql", "--query-output", "--head", "--max-files", "--output-dir", "--summary-json", "--manifest-json"]
+    var arguments = raw.makeIterator()
+    var inputs: [String] = []
+    var positionalOnly = false
+    while let token = arguments.next() {
+      if !positionalOnly && token == "--" {
+        positionalOnly = true
+      } else if !positionalOnly && token.hasPrefix("-") {
+        let option = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        if token == "--deep-pdf" && job.capabilityID == "document_intake_workbench" { continue }
+        guard let name = option.first, valueOptions.contains(String(name)),
+              option.count == 2 || arguments.next() != nil else { return nil }
+      } else {
+        inputs.append(token)
+      }
+    }
+    guard inputs.count == 1, let input = inputs.first, input.hasPrefix("/") || input.hasPrefix("~/") else { return nil }
+    let folder = FilesystemPath.canonicalURL(input)
+    guard filesystemURL(parent, contains: folder),
+          (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+    return folder.path
   }
 
   func chooseInputFiles() {
@@ -2741,10 +2778,13 @@ final class WorkbenchStore: ObservableObject {
 
     let workflowInputPaths = inputPaths
     let workflowOutputRootPath = outputRootPath
+    guard ensureOutputRootWriteApproved(inputPaths: workflowInputPaths) else { return agentStatusMessage }
+    let workflowApprovedFingerprint = outputRootRiskApprovalFingerprint
     let workflowPlanningEvidence = planningEvidence(for: plan)
     if !resumeFromPreviousSuccesses {
       agentPlanStepExecutions = [:]
-      persistAgentState()
+      persistAgentState(outputRoot: workflowOutputRootPath, inputs: workflowInputPaths,
+                        approvedFingerprint: workflowApprovedFingerprint)
     }
 
     isRunningAgentWorkflow = true
@@ -2787,6 +2827,7 @@ final class WorkbenchStore: ObservableObject {
             runDirectoryOverride: request.runDirectory,
             allowDuringAgentWorkflow: true,
             outputRootPathOverride: workflowOutputRootPath,
+            approvedFingerprint: workflowApprovedFingerprint,
             workflowExecutionID: executionIdentity.id,
             appliedApproval: request.restrictedLocalAutomationApproved ? .restrictedLocalAutomation : nil,
             declaredPlanSource: plan.source,
@@ -2808,10 +2849,14 @@ final class WorkbenchStore: ObservableObject {
             finishedAt: finishedAt,
             inputPathsOverride: workflowInputPaths,
             outputRootPathOverride: workflowOutputRootPath,
+            approvedFingerprint: workflowApprovedFingerprint,
             workflowExecutionID: executionIdentity.id
           )
         },
-        persistAgentState: { self.persistAgentState() }
+        persistAgentState: {
+          self.persistAgentState(outputRoot: workflowOutputRootPath, inputs: workflowInputPaths,
+                                 approvedFingerprint: workflowApprovedFingerprint)
+        }
       )
     )
   }
@@ -2874,6 +2919,7 @@ final class WorkbenchStore: ObservableObject {
     allowDuringAgentWorkflow: Bool = false,
     prepareGuidedArtifactsDirectory: Bool = false,
     outputRootPathOverride: String? = nil,
+    approvedFingerprint: String? = nil,
     workflowExecutionID: UUID? = nil,
     appliedApproval: RunApproval? = nil,
     declaredPlanSource: AgentPlanSource? = nil,
@@ -2907,7 +2953,9 @@ final class WorkbenchStore: ObservableObject {
     }
     let requestInputPaths = inputPathsOverride ?? inputPaths
     let requestOutputRootPath = outputRootPathOverride ?? outputRootPath
-    guard ensureOutputRootWriteApproved(inputPaths: requestInputPaths, outputRootPathOverride: requestOutputRootPath) else { return nil }
+    guard ensureOutputRootWriteApproved(inputPaths: requestInputPaths, outputRootPathOverride: requestOutputRootPath,
+                                        approvedFingerprint: approvedFingerprint) else { return nil }
+    let runApprovedFingerprint = approvedFingerprint ?? outputRootRiskApprovalFingerprint
     let outputRootConfirmationUsed: Bool
     if case .requiresConfirmation = filesystemSafetyPolicy.assessOutputRoot(requestOutputRootPath, inputPaths: requestInputPaths) {
       outputRootConfirmationUsed = true
@@ -2947,7 +2995,8 @@ final class WorkbenchStore: ObservableObject {
       workflowExecutionIdentity?.jobIDs.insert(job.id)
     }
     selectedJobID = job.id
-    await persistJobHistory(jobs)
+    await persistJobHistory(outputRoot: requestOutputRootPath, inputs: requestInputPaths,
+                            approvedFingerprint: runApprovedFingerprint, job: job)
     let interruptedOutput = InterruptedProcessOutputCapture()
     if selectJobs {
       selectedSection = .jobs
@@ -2994,7 +3043,7 @@ final class WorkbenchStore: ObservableObject {
       job.status = .running
       job.command = redactSecrets(command.pretty)
       job.startedAt = Date()
-      await replace(job)
+      await replace(job, outputRoot: requestOutputRootPath, approvedFingerprint: runApprovedFingerprint)
 
       if let replay {
         let launchCommand = command
@@ -3023,12 +3072,13 @@ final class WorkbenchStore: ObservableObject {
           await self.configuredSecrets
         },
         onInterrupted: { output in await interruptedOutput.record(output) },
-        cancellationRequested: { await self.isCancellationRequested }
+        cancellationRequested: { await self.isCancellationRequested },
+        onProcessExit: { await self.markFinalizingJobEvidence() }
       )
-      completion = .finished(result, cancellationRequested: isCancellationRequested)
+      completion = .finished(result)
     } catch {
       let partial = await interruptedOutput.snapshot()
-      if isCancellationRequested || error is CancellationError || isProcessRunnerCancellation(error) {
+      if error is CancellationError || isProcessRunnerCancellation(error) {
         job.status = .cancelled
         job.message = "Run cancelled by user."
       } else if case .timedOut? = error as? ProcessRunnerError {
@@ -3047,7 +3097,7 @@ final class WorkbenchStore: ObservableObject {
       job.status = .blocked
       job.message = "The reserved replay folder changed before evidence could be retained."
       job.finishedAt = Date()
-      await replace(job)
+      await replace(job, outputRoot: requestOutputRootPath, approvedFingerprint: runApprovedFingerprint)
       return job
     }
     job = await runBundleService.finalize(
@@ -3068,7 +3118,7 @@ final class WorkbenchStore: ObservableObject {
         job.warnings.append("The app could not retain the replay comparison.")
       }
     }
-    await replace(job)
+    await replace(job, outputRoot: requestOutputRootPath, approvedFingerprint: runApprovedFingerprint)
     if ownsCancellationState {
       isCancellationRequested = false
     }
@@ -3104,6 +3154,10 @@ final class WorkbenchStore: ObservableObject {
       return true
     }
     return false
+  }
+
+  private func markFinalizingJobEvidence() {
+    isFinalizingJobEvidence = true
   }
 
   func revealArtifact(_ artifact: Artifact) async {
@@ -3267,14 +3321,16 @@ final class WorkbenchStore: ObservableObject {
     }
   }
 
-  private func ensureOutputRootWriteApproved(inputPaths: [String], outputRootPathOverride: String? = nil) -> Bool {
+  private func ensureOutputRootWriteApproved(
+    inputPaths: [String], outputRootPathOverride: String? = nil, approvedFingerprint: String? = nil
+  ) -> Bool {
     let requestedRoot = outputRootPathOverride ?? outputRootPath
     switch filesystemSafetyPolicy.assessOutputRoot(requestedRoot, inputPaths: inputPaths) {
     case .safe:
       return true
     case .requiresConfirmation(let reason):
-      guard FilesystemPath.canonicalURL(requestedRoot) == FilesystemPath.canonicalURL(outputRootPath),
-            outputRootRiskApprovalIsCurrent(inputPaths: inputPaths) else {
+      guard outputRootWriteIsApproved(inputPaths: inputPaths, outputRoot: requestedRoot,
+                                      approvedFingerprint: approvedFingerprint) else {
         agentStatusMessage = "Output blocked until you confirm the path in Settings: \(reason)"
         return false
       }
@@ -3285,12 +3341,20 @@ final class WorkbenchStore: ObservableObject {
     }
   }
 
-  private func outputRootWriteIsApproved(inputPaths: [String]) -> Bool {
-    switch filesystemSafetyPolicy.assessOutputRoot(outputRootPath, inputPaths: inputPaths) {
+  private func outputRootWriteIsApproved(
+    inputPaths: [String], outputRoot: String? = nil, approvedFingerprint: String? = nil
+  ) -> Bool {
+    let root = outputRoot ?? outputRootPath
+    switch filesystemSafetyPolicy.assessOutputRoot(root, inputPaths: inputPaths) {
     case .safe:
       return true
     case .requiresConfirmation:
-      return outputRootRiskApprovalIsCurrent(inputPaths: inputPaths)
+      if let approvedFingerprint,
+         approvedFingerprint == currentOutputRootRiskApprovalFingerprint(inputPaths: inputPaths, outputRoot: root) {
+        return true
+      }
+      return FilesystemPath.canonicalURL(root) == FilesystemPath.canonicalURL(outputRootPath)
+        && outputRootRiskApprovalIsCurrent(inputPaths: inputPaths)
     case .blocked:
       return false
     }
@@ -3309,8 +3373,8 @@ final class WorkbenchStore: ObservableObject {
     outputRootRiskApproved = false
   }
 
-  private func currentOutputRootRiskApprovalFingerprint(inputPaths: [String]) -> String {
-    let root = canonicalFilesystemURL(outputRootPath).path
+  private func currentOutputRootRiskApprovalFingerprint(inputPaths: [String], outputRoot: String? = nil) -> String {
+    let root = canonicalFilesystemURL(outputRoot ?? outputRootPath).path
     let inputs = Set(inputPaths.map { canonicalFilesystemURL($0).path }).sorted()
     return ([root] + inputs).joined(separator: "\u{1F}")
   }
@@ -3321,16 +3385,15 @@ final class WorkbenchStore: ObservableObject {
     arguments += [option, trimmed]
   }
 
-  private func replace(_ job: JobRecord) async {
+  private func replace(_ job: JobRecord, outputRoot: String? = nil, approvedFingerprint: String? = nil) async {
     guard let index = jobs.firstIndex(where: { $0.id == job.id }) else { return }
     jobs[index] = job
-    await persistJobHistory(jobs)
+    await persistJobHistory(outputRoot: outputRoot, inputs: outputRoot == nil ? inputPaths : job.requestInputPaths,
+                            approvedFingerprint: approvedFingerprint, job: job, insertIfMissing: outputRoot != nil)
   }
 
   private var jobHistoryURL: URL {
-    URL(fileURLWithPath: outputRootPath)
-      .appendingPathComponent(".scientificworkbench", isDirectory: true)
-      .appendingPathComponent("jobs.json")
+    persistenceDirectory(for: outputRootPath).appendingPathComponent("jobs.json")
   }
 
   private var exportedPlansDirectory: URL {
@@ -3352,9 +3415,12 @@ final class WorkbenchStore: ObservableObject {
   }
 
   private var agentStateURL: URL {
-    URL(fileURLWithPath: outputRootPath)
+    persistenceDirectory(for: outputRootPath).appendingPathComponent("agent_state.json")
+  }
+
+  private func persistenceDirectory(for outputRoot: String) -> URL {
+    isolatedPersistenceDirectory ?? URL(fileURLWithPath: outputRoot, isDirectory: true)
       .appendingPathComponent(".scientificworkbench", isDirectory: true)
-      .appendingPathComponent("agent_state.json")
   }
 
   private func loadJobHistory(deferHydration: Bool = false) {
@@ -3390,6 +3456,7 @@ final class WorkbenchStore: ObservableObject {
             self.recordJobHistoryRecovery(result, archiveURL: archiveURL)
           }
           self.installRestoredJobHistory(records, deferCapture: deferCapture)
+          if !deferCapture { self.recordRestoredHistoryChanges(from: result.jobs, to: records, at: url) }
         } catch {
           guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
           self.handleJobHistoryLoadError(error, at: url)
@@ -3404,7 +3471,9 @@ final class WorkbenchStore: ObservableObject {
         let archiveURL = try jobHistoryStore.rewriteRecovered(result, source: source, at: url)
         recordJobHistoryRecovery(result, archiveURL: archiveURL)
       }
-      installRestoredJobHistory(Self.hydratedJobHistory(result.jobs, secrets: secrets))
+      let records = Self.hydratedJobHistory(result.jobs, secrets: secrets)
+      installRestoredJobHistory(records)
+      recordRestoredHistoryChanges(from: result.jobs, to: records, at: url)
     } catch {
       handleJobHistoryLoadError(error, at: url)
     }
@@ -3428,6 +3497,13 @@ final class WorkbenchStore: ObservableObject {
     historyCaptureRevision &+= 1
     jobs = records
     selectedJobID = retainedSelection ?? records.first?.id
+  }
+
+  private func recordRestoredHistoryChanges(from old: [JobRecord], to updated: [JobRecord], at url: URL) {
+    let changes = zip(old, updated).compactMap { previous, current in
+      previous == current ? nil : JobHistoryStore.RestoredChange(expected: previous, updated: current)
+    }
+    restoredHistoryChanges = changes.isEmpty ? nil : (url, changes)
   }
 
   nonisolated private static func hydratedJobHistory(
@@ -3634,9 +3710,12 @@ final class WorkbenchStore: ObservableObject {
     persistAgentState()
   }
 
-  private func persistAgentState() {
-    guard outputRootWriteIsApproved(inputPaths: inputPaths) else { return }
-    let url = agentStateURL
+  private func persistAgentState(
+    outputRoot: String? = nil, inputs: [String]? = nil, approvedFingerprint: String? = nil
+  ) {
+    guard outputRootWriteIsApproved(inputPaths: inputs ?? inputPaths, outputRoot: outputRoot,
+                                    approvedFingerprint: approvedFingerprint) else { return }
+    let url = persistenceDirectory(for: outputRoot ?? outputRootPath).appendingPathComponent("agent_state.json")
     do {
       try agentStateStore.persist(
         snapshot: AgentStateSnapshot(
@@ -3654,17 +3733,29 @@ final class WorkbenchStore: ObservableObject {
   }
 
   @discardableResult
-  private func persistJobHistory(_ records: [JobRecord]) async -> Bool {
-    guard outputRootWriteIsApproved(inputPaths: inputPaths) else {
+  private func persistJobHistory(
+    outputRoot: String? = nil, inputs: [String]? = nil, approvedFingerprint: String? = nil,
+    job: JobRecord? = nil, insertIfMissing: Bool = true
+  ) async -> Bool {
+    guard outputRootWriteIsApproved(inputPaths: inputs ?? inputPaths, outputRoot: outputRoot,
+                                    approvedFingerprint: approvedFingerprint) else {
       jobHistorySaveError = "Could not save job history. Review the output folder in Settings."
       return false
     }
-    let url = jobHistoryURL
+    let url = persistenceDirectory(for: outputRoot ?? outputRootPath).appendingPathComponent("jobs.json")
+    let restored = restoredHistoryChanges?.url == url ? restoredHistoryChanges?.changes ?? [] : []
     let id = UUID()
     let precedingWrite = jobHistoryWrite?.task
     let task: Task<Result<Void, Error>, Never> = Task.detached(priority: .userInitiated) {
       _ = await precedingWrite?.value
-      return Result { try JobHistoryStore().persist(jobs: records, to: url) }
+      return Result {
+        let history = JobHistoryStore()
+        if let job {
+          try history.upsert(job, at: url, insertIfMissing: insertIfMissing, restored: restored)
+        } else {
+          try history.persist(jobs: [], to: url)
+        }
+      }
     }
     jobHistoryWrite = (id, task)
     isSavingJobHistory = true
@@ -3672,13 +3763,12 @@ final class WorkbenchStore: ObservableObject {
     if jobHistoryWrite?.id == id {
       jobHistoryWrite = nil
       isSavingJobHistory = false
-      if jobHistoryURL == url {
-        switch result {
-        case .success:
-          jobHistorySaveError = nil
-        case .failure(let error):
-          jobHistorySaveError = "Could not save job history. \(redactSecrets(error.localizedDescription))"
-        }
+      switch result {
+      case .success:
+        if restoredHistoryChanges?.url == url { restoredHistoryChanges = nil }
+        jobHistorySaveError = nil
+      case .failure(let error):
+        jobHistorySaveError = "Could not save job history. \(redactSecrets(error.localizedDescription))"
       }
     }
     if case .success = result { return true }
@@ -4171,11 +4261,13 @@ final class WorkbenchStore: ObservableObject {
     finishedAt: Date,
     inputPathsOverride: [String]? = nil,
     outputRootPathOverride: String? = nil,
+    approvedFingerprint: String? = nil,
     workflowExecutionID: UUID? = nil
   ) -> String? {
     let summaryInputPaths = inputPathsOverride ?? inputPaths
     let summaryOutputRootPath = outputRootPathOverride ?? outputRootPath
-    guard ensureOutputRootWriteApproved(inputPaths: summaryInputPaths, outputRootPathOverride: summaryOutputRootPath) else { return nil }
+    guard ensureOutputRootWriteApproved(inputPaths: summaryInputPaths, outputRootPathOverride: summaryOutputRootPath,
+                                        approvedFingerprint: approvedFingerprint) else { return nil }
     do {
       let fileURL = try workflowSummaryService.write(
         request: WorkflowSummaryRequest(

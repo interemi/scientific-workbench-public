@@ -14,6 +14,21 @@ protocol CloudCredentialStoring {
 }
 
 @MainActor
+final class SessionCloudCredentialStore: CloudCredentialStoring {
+  private var keys: [AIProvider: String] = [:]
+
+  func readKey(for provider: AIProvider) -> String {
+    keys[provider] ?? ""
+  }
+
+  func saveKey(_ key: String, for provider: AIProvider) -> CredentialWriteResult {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    keys[provider] = trimmed.isEmpty ? nil : trimmed
+    return .success
+  }
+}
+
+@MainActor
 struct KeychainCredentialStore: CloudCredentialStoring {
   private let service: String
 

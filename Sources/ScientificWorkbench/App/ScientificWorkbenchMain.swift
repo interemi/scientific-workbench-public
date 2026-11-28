@@ -22,7 +22,7 @@ enum ScientificWorkbenchMain {
     if launchOptions.exitAfterRun, launchOptions.shouldRun {
       DispatchQueue.main.async {
         Task { @MainActor in
-          let store = LaunchSessionStoreFactory.makeStore(options: launchOptions)
+          let store = LaunchSessionStoreFactory.makeStoreForLaunch(options: launchOptions)
           await store.startupRefresh()
           await store.runLaunchAutomation(launchOptions)
         }

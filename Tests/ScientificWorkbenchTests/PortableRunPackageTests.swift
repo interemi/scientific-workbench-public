@@ -83,6 +83,64 @@ extension ScientificWorkbenchTests {
   }
 
   @Test
+  func portableRunPreservesUnitsAndRejectsAnotherOutputsBytesAtTheSelectedPath() async throws {
+    let header = """
+      # %ECSV 1.0
+      # ---
+      # datatype:
+      # - {name: speed, unit: km / s, datatype: float64}
+      # - {name: motion, unit: mas / yr, datatype: float64}
+      # - {name: name, datatype: string}
+      # delimiter: ','
+      # schema: astropy-2.0
+      speed,motion,name
+
+      """
+    let aBytes = Data((header + "1,2,A / B\n").utf8)
+    let bBytes = Data((header + "3,4,A / B\n").utf8)
+    let root = try makeScenarioFixture(name: "portable-verified-units", files: [
+      "run/a.ecsv": String(decoding: aBytes, as: UTF8.self),
+      "run/b.ecsv": String(decoding: bBytes, as: UTF8.self)
+    ])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let run = root.appendingPathComponent("run")
+    let capability = sampleCapability()
+    var job = JobRecord(capability: capability, runDirectory: run.path)
+    job.status = .succeeded
+    job.artifacts = ArtifactDiscovery().discover(in: run.path)
+    let a = try #require(job.artifacts.first { $0.relativePath == "a.ecsv" })
+    let b = try #require(job.artifacts.first { $0.relativePath == "b.ecsv" })
+    let provenance = RunProvenanceService()
+    let start = await provenance.captureStart(
+      request: .init(capabilityID: capability.id, inputPaths: [], outputDirectory: run.path, rawArguments: ""),
+      capability: capability, skillRoot: root.path, outputRootConfirmationUsed: false, secrets: []
+    )
+    job.artifacts.append(try provenance.write(start: start, job: job))
+
+    let table = TablePreviewService()
+    let scope = TableSynthesisScope(cursor: .first, rows: 2...2, columns: 1...2)
+    #expect(try await table.readEvidence(a, in: job, scope: scope, redact: { $0 }).cells.map(\.value) == ["1", "2"])
+    let packages = PortableRunPackageService()
+    let exported = root.appendingPathComponent("verified.zip")
+    let report = try packages.export(job: job, selection: .init(outputIDs: [a.id]), to: exported, secrets: [])
+    #expect(try PortableRunZIP.decode(Data(contentsOf: exported))["outputs/output-1.ecsv"] == aBytes)
+    #expect(report.entries.first { $0.kind == .selectedOutput }?.originalSHA256 ==
+      RunFileFingerprint.read(a.url, maximumBytes: RunFileFingerprint.defaultReadBudget).sha256)
+    #expect(try packages.review(at: exported).includesSelectedData)
+
+    try bBytes.write(to: a.url, options: .atomic)
+    await #expect(throws: RunEvidenceUnavailable.changedArtifact) {
+      try await table.readEvidence(a, in: job, scope: scope, redact: { $0 })
+    }
+    #expect(throws: PortableRunPackageService.Unavailable.changedArtifact) {
+      try packages.export(job: job, selection: .init(outputIDs: [a.id]),
+                          to: root.appendingPathComponent("changed.zip"), secrets: [])
+    }
+    #expect(try await table.readEvidence(b, in: job, scope: scope, redact: { $0 }).cells.map(\.value) == ["3", "4"])
+    #expect(!PortableRunContent.isShareableText(Data("example,/Users/fixture/private.csv\n".utf8), secrets: []))
+  }
+
+  @Test
   func portableZIPKeepsBinaryBytesAndRejectsUnsupportedMemberNames() throws {
     let members = ["readme.md": Data("Verified members\n".utf8), "outputs/output-1.png": Data([0, 0x80, 0xFF, 0])]
     let canonical = try PortableRunZIP.encode(members)

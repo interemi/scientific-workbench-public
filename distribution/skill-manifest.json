@@ -4863,8 +4863,8 @@
     "scientific-data-astro/fixtures/astrometry_net_workbench.py": {
       "executable": false,
       "kind": "file",
-      "sha256": "870e8870b2896878bcb9c324c424fde05b22a68467fefef03bd005e04680c87e",
-      "size": 146086
+      "sha256": "9fd3cac44ebe0a5e18152e55f1a3961e8b6fd3b3106d75c307001dbc360ac474",
+      "size": 146870
     },
     "scientific-data-astro/fixtures/datanalysis_env.py": {
       "executable": false,
@@ -4911,8 +4911,8 @@
     "scientific-data-astro/fixtures/inspect_fits.py": {
       "executable": false,
       "kind": "file",
-      "sha256": "45793364d3fc3ec81316a5937aefe8ca2c3ccd4c6b15c74d85cf22d928e3b87f",
-      "size": 34008
+      "sha256": "8346e17f585971fb7f24c6a2be8742136fdbc6614b5bcd672520c92ea458ef73",
+      "size": 34476
     },
     "scientific-data-astro/fixtures/istarmod_workbench.py": {
       "executable": false,

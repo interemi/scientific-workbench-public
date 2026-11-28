@@ -310,7 +310,7 @@ def _first_image_hdu(path: Path):
     return None, None, None
 
 
-def _first_celestial_wcs_hdu(path: Path):
+def _first_celestial_wcs_hdu(path: Path, *, verify_layout: bool = False):
     if not _is_fits(path):
         return None, None, None, False
     with fits.open(path, memmap=False) as hdus:
@@ -325,6 +325,18 @@ def _first_celestial_wcs_hdu(path: Path):
             if not getattr(wcs, "has_celestial", False):
                 continue
             shape = hdu.shape if hdu.is_image else ()
+            if verify_layout:
+                try:
+                    celestial_axes = wcs.axis_correlation_matrix[[wcs.wcs.lng, wcs.wcs.lat]].any(axis=0)
+                    pixel_axes = np.flatnonzero(celestial_axes).tolist()
+                    wcs.celestial
+                except Exception as exc:
+                    raise SystemExit(f"Cannot verify the WCS of FITS HDU {index}: its celestial axes are not separable.") from exc
+                if shape and pixel_axes != [0, 1]:
+                    raise SystemExit(
+                        f"Cannot verify the image footprint of FITS HDU {index}: "
+                        "the celestial WCS must use FITS pixel axes 1 and 2."
+                    )
             if len(shape) >= 2 and all(shape):
                 return index, header.copy(), tuple(shape[-2:]), True
             return index, header.copy(), None, False
@@ -1276,7 +1288,9 @@ def build_preflight(path: Path, args, *, verify_wcs_hdu=False) -> dict:
     }
     if not path.exists():
         raise SystemExit(f"Input file not found: {path}")
-    wcs_hdu_index, wcs_header, wcs_shape, wcs_has_image = _first_celestial_wcs_hdu(path)
+    wcs_hdu_index, wcs_header, wcs_shape, wcs_has_image = _first_celestial_wcs_hdu(
+        path, verify_layout=verify_wcs_hdu,
+    )
     if verify_wcs_hdu:
         hdu_index = wcs_hdu_index if wcs_has_image else None
         header, shape = wcs_header, wcs_shape

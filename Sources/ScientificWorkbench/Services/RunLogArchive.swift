@@ -18,6 +18,26 @@ struct RunLogArchive: Sendable {
     self.currentSecrets = currentSecrets
   }
 
+  func fallbackExcerpt(
+    from source: URL, stream: RunLogStream, maximumInputBytes: Int, maximumExcerptBytes: Int,
+    additionalSecrets: [String]
+  ) -> BoundedProcessOutput? {
+    let secrets = initialSecrets + additionalSecrets
+    // The runner owns this temporary folder and removes it after evidence is collected.
+    let temporary = RunLogArchive(runDirectory: source.deletingLastPathComponent().path, secrets: secrets)
+    if let excerpt = temporary.retain(
+      from: source, stream: stream, maximumInputBytes: maximumInputBytes,
+      maximumExcerptBytes: maximumExcerptBytes, additionalSecrets: []
+    ) {
+      return excerpt
+    }
+    guard let raw = BoundedProcessOutput.read(at: source, maximumBytes: maximumExcerptBytes),
+          !raw.wasTruncated else { return nil }
+    return BoundedProcessOutput(
+      text: SecretsRedactor.redact(raw.text, secrets: secrets), totalBytes: raw.totalBytes, wasTruncated: false
+    )
+  }
+
   func retain(
     from source: URL, stream: RunLogStream, maximumInputBytes: Int, maximumExcerptBytes: Int,
     additionalSecrets: [String]

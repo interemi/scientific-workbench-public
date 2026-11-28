@@ -11,6 +11,8 @@ dependency mode. Record the build and scope of any manual app checks.
 
 For scientific workflows, identify synthetic fixtures, the reference method,
 expected and actual values, units, tolerances, and before/after input hashes.
+Record validation of affected parameters and the expected and observed outcome
+states for relevant successful, warning, or rejected cases.
 Record scientific-review limits alongside the technical result.
 
 ## Scope and risks

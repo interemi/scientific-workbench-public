@@ -460,6 +460,8 @@ struct ProcessResult: Equatable, Sendable {
   let stdoutWasTruncated: Bool
   let stderrWasTruncated: Bool
   let retainedLogs: Set<RunLogStream>
+  let logRetentionFailures: Set<RunLogStream>
+  let wasCancelled: Bool
 
   init(
     exitCode: Int32,
@@ -471,7 +473,9 @@ struct ProcessResult: Equatable, Sendable {
     stderrTotalBytes: Int? = nil,
     stdoutWasTruncated: Bool = false,
     stderrWasTruncated: Bool = false,
-    retainedLogs: Set<RunLogStream> = []
+    retainedLogs: Set<RunLogStream> = [],
+    logRetentionFailures: Set<RunLogStream> = [],
+    wasCancelled: Bool = false
   ) {
     self.exitCode = exitCode
     self.stdout = stdout
@@ -483,6 +487,8 @@ struct ProcessResult: Equatable, Sendable {
     self.stdoutWasTruncated = stdoutWasTruncated
     self.stderrWasTruncated = stderrWasTruncated
     self.retainedLogs = retainedLogs
+    self.logRetentionFailures = logRetentionFailures
+    self.wasCancelled = wasCancelled
   }
 }
 
