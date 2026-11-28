@@ -132,8 +132,11 @@ record](P0_04_P1_10_LOCAL_ACCEPTANCE_2026-10-04.md) closes P0.04's local
 scripted criterion with synthetic inputs, error and recovery, cancellation,
 restart, and unchanged-input checks. The November 6 status badge review
 records measured contrast and verifies the correction in both appearances.
-P1.10 remains open for spoken VoiceOver announcements and contrast coverage
-beyond the reviewed badges. [Status badge review](P1_10_STATUS_BADGE_CONTRAST_2026-11-06.md)
+The November 28 P1.10 retest records notice contrast, compact-window actions,
+keyboard activation, and VoiceOver captions in Dashboard, Capabilities, Jobs,
+and Results. The review covers sampled workflows on the available Mac.
+[Status badge review](P1_10_STATUS_BADGE_CONTRAST_2026-11-06.md) ·
+[Accessibility retest](P1_10_ACCESSIBILITY_RETEST_2026-11-28.md)
 
 Exit: reproducible examples, reviewed expected values, and a dated performance
 and usability baseline.
