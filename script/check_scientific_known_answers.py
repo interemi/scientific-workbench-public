@@ -116,6 +116,17 @@ def check_manifest(path: Path, inputs: list[Path], outputs: list[Path]) -> None:
             require(recorded.get("sha256") == sha256(file), f"manifest {role} hash differs for {file.name}")
 
 
+def check_signed_fits_scale(header: dict) -> list[float]:
+    scales = []
+    for key, reference in (("CDELT1", -1 / 3600), ("CDELT2", 1 / 3600)):
+        value = header.get(key)
+        require(type(value) in (float, int) and math.isfinite(value)
+                and abs(value - reference) < 1e-12,
+                f"FITS backend {key} should be {reference!r} deg/pixel, got {value!r}")
+        scales.append(value)
+    return scales
+
+
 def check_fits_crop(source: Path, case: Path, original_wcs, environment: dict[str, str]) -> float:
     from astropy.wcs import WCS
 
@@ -225,11 +236,7 @@ def inspect_fits_case(root: Path, environment: dict[str, str]) -> dict:
     require(header.get("BUNIT") == "adu" and header.get("RADESYS") == "ICRS"
             and header.get("CUNIT1") == "deg" and header.get("CUNIT2") == "deg",
             "FITS backend lost declared units or frame")
-    signed_scales = [header.get("CDELT1"), header.get("CDELT2")]
-    require(all(type(scale) in (float, int) and math.isfinite(scale)
-                and abs(scale - reference) < 1e-12
-                for scale, reference in zip(signed_scales, (-1 / 3600, 1 / 3600), strict=True)),
-            "FITS backend signed WCS axes differ")
+    signed_scales = check_signed_fits_scale(header)
     require(backend_wcs.get("crval") == [150, -30] and backend_wcs.get("crpix") == [4.5, 4.5],
             "FITS backend WCS reference differs")
     require(backend_wcs.get("reference_frame") == "ICRS" and backend_wcs.get("axis_units") == ["deg", "deg"],
@@ -239,8 +246,19 @@ def inspect_fits_case(root: Path, environment: dict[str, str]) -> dict:
             "FITS backend projection-plane scales differ")
     require(preview.is_file() and preview.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
             "FITS display-only preview is absent or invalid")
+    require(result["results"].get("preview", {}).get("coordinates") == "wcs",
+            "FITS WCS quicklook did not report its rendered coordinate mode")
     check_manifest(manifest, [source], [summary, preview])
     crop_origin_error = check_fits_crop(source, root / "fits-crop", wcs, environment)
+    simple = root / "fits-simple-fallback"
+    fallback_summary, fallback_preview = (simple / name for name in ("summary.json", "pixels.png"))
+    fallback = run([
+        *command[:3], "--force-simple-fallback", "--preview", str(fallback_preview),
+        "--summary-json", str(fallback_summary),
+    ], simple, environment)
+    require(fallback.returncode == 0 and fallback_preview.is_file()
+            and read_json(fallback_summary)["results"].get("preview", {}).get("coordinates") == "pixel",
+            "simple FITS quicklook did not retain its pixel coordinate mode")
     rejected_dir = root / "fits-invalid-pixel"
     rejected_summary = rejected_dir / "summary.json"
     rejected_manifest = rejected_dir / "manifest.json"
@@ -855,6 +873,56 @@ def existing_wcs_cases(root: Path, environment: dict[str, str]) -> dict:
             "no-WCS input produced a completed verification")
     require(sha256(no_wcs) == original, "WCS verification changed the no-WCS input")
     checks[case.name] = {"status": diagnostic["app_status"], "input_sha256": original}
+
+    for permuted in (False, True):
+        name = "wcs_cube_permuted" if permuted else "wcs_cube_celestial_first"
+        cube_header = fits.Header()
+        axes = [
+            ("RA---TAN", "deg", 16.5, 150.0, -1 / 3600),
+            ("DEC--TAN", "deg", 9.5, -30.0, 1 / 3600),
+            ("FREQ", "Hz", 1.0, 1e9, 1e6),
+        ]
+        if permuted:
+            axes = [axes[2], *axes[:2]]
+        for index, (ctype, unit, pix, value, scale) in enumerate(axes, 1):
+            cube_header.update({f"CTYPE{index}": ctype, f"CUNIT{index}": unit, f"CRPIX{index}": pix,
+                                f"CRVAL{index}": value, f"CDELT{index}": scale})
+        cube = root / "input" / f"{name}.fits"
+        shape = (18, 32, 4) if permuted else (4, 18, 32)
+        fits.PrimaryHDU(np.arange(4 * 18 * 32, dtype=np.float32).reshape(shape), header=cube_header).writeto(cube)
+        original = sha256(cube)
+        case = root / name
+        summary = case / "summary.json"
+        products = case / "products"
+        completed = run(
+            [sys.executable, str(ROOT / "skills/scientific-data-astro/scripts/astrometry_net_workbench.py"),
+             "verify-existing-wcs", str(cube), "--output-dir", str(products), "--summary-json", str(summary)],
+            case, environment,
+        )
+        payload = read_json(summary, capability=capability)
+        result = payload["results"]
+        if permuted:
+            require(completed.returncode == 2 and payload["app_status"] == "BLOCKED_CONTROLADO"
+                    and "must use FITS pixel axes 1 and 2" in result.get("blocked_reason", "")
+                    and not result.get("field_corners") and not (products / "existing_wcs_quicklook.png").exists(),
+                    "permuted FITS cube must omit an unsupported celestial footprint")
+        else:
+            from astropy.wcs import WCS
+            baseline = WCS(naxis=2)
+            baseline.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+            baseline.wcs.crpix = [16.5, 9.5]
+            baseline.wcs.crval = [150.0, -30.0]
+            baseline.wcs.cdelt = [-1 / 3600, 1 / 3600]
+            corners = result["field_corners"]
+            require(completed.returncode == 0 and payload["app_status"] == "PASS"
+                    and {(row["x"], row["y"]) for row in corners} == {(0, 0), (31, 0), (0, 17), (31, 17)},
+                    "celestial-first FITS cube used an incorrect footprint")
+            for row in corners:
+                expected = baseline.pixel_to_world(row["x"], row["y"]).icrs
+                require(separation_arcsec(row["ra_deg"], row["dec_deg"], expected.ra.deg, expected.dec.deg) < 1e-7,
+                        "celestial-first FITS cube disagreed with the independent two-dimensional WCS")
+        require(sha256(cube) == original, "WCS verification changed the cube")
+        checks[name] = {"status": payload["app_status"], "input_sha256": original}
     return checks
 
 

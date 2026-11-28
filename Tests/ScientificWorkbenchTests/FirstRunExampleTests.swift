@@ -207,7 +207,7 @@ extension ScientificWorkbenchTests {
     let root = try makeExampleTestRoot()
     defer { removeEphemeralExampleTestRoot(root) }
     let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Example-\(UUID().uuidString)"))
-    let output = root.appendingPathComponent("Outputs", isDirectory: true)
+    let output = root.appendingPathComponent("Downloads", isDirectory: true)
     let library = root.appendingPathComponent("Examples", isDirectory: true)
     defaults.set(output.path, forKey: "outputRootPath")
     let store = WorkbenchStore(
@@ -218,6 +218,10 @@ extension ScientificWorkbenchTests {
       firstRunExampleLibraryRoot: library
     )
     store.capabilities = [expertFITSCapability()]
+    store.inputPaths = [root.appendingPathComponent("older.fits").path]
+    store.setCapabilityArgumentDraft("older args", for: "inspect_fits")
+    store.setCapabilityArgumentDraft("keep these", for: "profile_table")
+    store.outputRootRiskApproved = true
 
     store.prepareFirstRunExample(.fits)
     let first = try #require(store.preparedFirstRunExample)
@@ -228,6 +232,10 @@ extension ScientificWorkbenchTests {
     #expect(store.capabilityCatalogMode == .expert)
     #expect(store.searchText == "inspect_fits")
     #expect(store.selectedSection == .capabilities)
+    #expect(!store.outputRootRiskApproved)
+    #expect(store.capabilityArgumentDraft(for: "inspect_fits").isEmpty)
+    #expect(store.capabilityArgumentDraft(for: "profile_table") == "keep these")
+    #expect(!FileManager.default.fileExists(atPath: output.path))
     let original = try Data(contentsOf: URL(fileURLWithPath: try #require(first.inputPaths.first)))
 
     store.prepareFirstRunExample(.fits)
@@ -296,6 +304,23 @@ extension ScientificWorkbenchTests {
     #expect(store.selectedSection == .capabilities)
     #expect(store.relatedFirstRunJobs(to: intakeJob).map(\.id) == [tableJob.id])
     #expect(store.relatedFirstRunJobs(to: tableJob).map(\.id) == [intakeJob.id])
+
+    let night = URL(fileURLWithPath: prepared.inputPaths[0]).appendingPathComponent("night 1")
+    try FileManager.default.createDirectory(at: night, withIntermediateDirectories: false)
+    intakeJob.requestRawArguments = "\(ShellWords.quote(night.path)) --max-files=8"
+    tableJob.requestInputPaths = [night.path]
+    let newerJobs = (0..<3).map { index in
+      var job = JobRecord(capability: tableCapability, runDirectory: root.appendingPathComponent("repeat-\(index)").path)
+      job.requestInputPaths = [night.path]
+      job.status = .succeeded
+      return job
+    }
+    store.jobs = newerJobs + [tableJob, intakeJob]
+    store.prepareMixedDataFollowUp(for: intakeJob)
+    #expect(store.inputPaths.map(FilesystemPath.canonicalURL) == [FilesystemPath.canonicalURL(night.path)])
+    #expect(store.relatedFirstRunJobs(to: tableJob).prefix(3).first?.id == intakeJob.id)
+    intakeJob.requestRawArguments += " \(ShellWords.quote(prepared.inputPaths[0]))"
+    #expect(!store.canPrepareMixedDataFollowUp(for: intakeJob))
 
     intakeJob.status = .failed
     #expect(!store.canPrepareMixedDataFollowUp(for: intakeJob))

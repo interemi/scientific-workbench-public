@@ -107,23 +107,29 @@ struct JobEvidenceAssessmentService: Sendable {
     }
 
     var verifiedBytes: Int64 = 0
+    var incomplete: String?
     for output in outputs {
       guard let rawPath = output["path"] as? String,
             let url = outputURL(rawPath, under: root) else {
-        return EvidenceStage(title: title, level: .incomplete,
-                             detail: "A declared output has no safe path inside the run folder.")
+        incomplete = incomplete ?? "A declared output has no safe path inside the run folder."
+        continue
       }
       guard output["exists"] as? Bool == true,
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-            values.isRegularFile == true,
-            let fileSize = values.fileSize else {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]) else {
+        return EvidenceStage(title: title, level: .fail, detail: "A declared output is missing.")
+      }
+      if values.isDirectory == true {
+        incomplete = incomplete ?? "A declared directory is present, but its contents are not verified by the manifest."
+        continue
+      }
+      guard values.isRegularFile == true, let fileSize = values.fileSize else {
         return EvidenceStage(title: title, level: .fail,
                              detail: "A declared output is missing or is not a regular file.")
       }
       guard let recordedSize = output["size_bytes"] as? NSNumber,
             recordedSize.int64Value >= 0 else {
-        return EvidenceStage(title: title, level: .incomplete,
-                             detail: "A declared output has no usable size in the manifest.")
+        incomplete = incomplete ?? "A declared output has no usable size in the manifest."
+        continue
       }
       if recordedSize.int64Value != Int64(fileSize) {
         return EvidenceStage(title: title, level: .fail,
@@ -132,23 +138,26 @@ struct JobEvidenceAssessmentService: Sendable {
       guard let expectedHash = output["sha256"] as? String,
             expectedHash.count == 64,
             expectedHash.allSatisfy({ $0.isHexDigit }) else {
-        return EvidenceStage(title: title, level: .incomplete,
-                             detail: "A declared output has no usable SHA-256 in the manifest.")
+        incomplete = incomplete ?? "A declared output has no usable SHA-256 in the manifest."
+        continue
       }
       guard fileSize <= RunFileFingerprint.defaultReadBudget - verifiedBytes else {
-        return EvidenceStage(title: title, level: .incomplete,
-                             detail: "Outputs exceed the 64 MiB on-demand verification limit; inspect the retained manifest separately.")
+        incomplete = incomplete ?? "Outputs exceed the 64 MiB on-demand verification limit; inspect the retained manifest separately."
+        continue
       }
       verifiedBytes += Int64(fileSize)
       let outputDigest = RunFileFingerprint.read(url, maximumBytes: Int64(fileSize))
       guard let actualHash = outputDigest.sha256, outputDigest.byteCount == Int64(fileSize) else {
-        return EvidenceStage(title: title, level: .incomplete,
-                             detail: "A declared output could not be read within its recorded size for SHA-256 verification.")
+        incomplete = incomplete ?? "A declared output could not be read within its recorded size for SHA-256 verification."
+        continue
       }
       guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
         return EvidenceStage(title: title, level: .fail,
                              detail: "A declared output SHA-256 differs from the manifest.")
       }
+    }
+    if let incomplete {
+      return EvidenceStage(title: title, level: .incomplete, detail: incomplete)
     }
     return EvidenceStage(title: title, level: .pass,
                          detail: "\(outputs.count) declared output(s) are present and match their recorded sizes and SHA-256 hashes.")

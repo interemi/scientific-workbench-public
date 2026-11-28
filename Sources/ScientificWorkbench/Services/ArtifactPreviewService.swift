@@ -249,7 +249,7 @@ struct ArtifactPreviewService {
 struct ArtifactPreviewSnapshot: Sendable {
   let inspection: ArtifactInspection
   var payload: ArtifactPreviewPayload?
-  let isGeneratedFITS: Bool
+  let fitsPreviewCoordinates: String?
   let fitsInspection: FITSInspectionSummary?
   let measurementSummary: ScientificMeasurementSummary?
 }
@@ -284,13 +284,20 @@ actor ArtifactPreviewLoader {
       }
     }
     guard !Task.isCancelled else { return nil }
-    let generated = artifact.artifactType == "preview_png" && job.capabilityID == "inspect_fits"
-      && (job.requestInputPaths.first.map(FirstRunExampleService.isGeneratedFITS(at:)) ?? false)
+    let isFITSPreview = includePreview && artifact.artifactType == "preview_png" && job.capabilityID == "inspect_fits"
+    let coordinates: String?
+    if isFITSPreview, let summary = job.artifacts.first(where: { $0.relativePath == "summary.json" }),
+       let summaryURL = inspection.previewURL(for: summary, in: job),
+       let preview = FITSInspectionSummary.load(from: summaryURL)?.preview, preview.status == "rendered" {
+      coordinates = preview.coordinates
+    } else {
+      coordinates = nil
+    }
     let fitsInspection = includePreview && job.capabilityID == "inspect_fits" && artifact.relativePath == "summary.json"
       ? metadata.resolvedPreviewURL.flatMap { FITSInspectionSummary.load(from: $0) } : nil
     let measurementSummary = includePreview && (artifact.artifactType == "summary_json" || artifact.relativePath == "summary.json")
       ? metadata.resolvedPreviewURL.flatMap { ScientificMeasurementSummary.load(from: $0, capabilityID: job.capabilityID) } : nil
-    return ArtifactPreviewSnapshot(inspection: metadata, payload: payload, isGeneratedFITS: generated,
+    return ArtifactPreviewSnapshot(inspection: metadata, payload: payload, fitsPreviewCoordinates: coordinates,
                                    fitsInspection: fitsInspection, measurementSummary: measurementSummary)
   }
 

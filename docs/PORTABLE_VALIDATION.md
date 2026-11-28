@@ -183,10 +183,13 @@ on the exact commit being used. No manual app session on another Mac has been
 completed.
 
 The [2026-10-02 installation rehearsal](INSTALLATION_REHEARSAL_2026-10-02.md)
-records a later, exact public-main clone at `9c85141`: 312/312 local Swift
-tests, release readiness, the quality gate without DOCUS, strict public
-documentation audit, a new local locked Core environment, 23/23 Core cases,
-and an isolated GUI table run. Its [main Core run](https://github.com/interemi/scientific-workbench-public/actions/runs/36998229330)
+records a fresh local locked Core installation from `5c89a1546028d8a593fa8d0fba8002890667fcec`.
+An exact public-main clone at `9c8514120ee390c27519977d595b28db7d91cb15`
+previewed the installation plan and reused that environment for the 23/23 Core
+cases and the isolated GUI table run. The two commits have identical bundled
+skills, locks, installer, and portable runner. The later clone also passed
+312/312 local Swift tests, release readiness, the quality gate without DOCUS,
+and strict public documentation audit. Its [main Core run](https://github.com/interemi/scientific-workbench-public/actions/runs/36998229330)
 passed on macOS 15 arm64 locked and Intel unlocked-compatibility. A separate
 [Full run on the identical PR tree](https://github.com/interemi/scientific-workbench-public/actions/runs/36997759557)
 passed fresh Full installation, 23 Core cases, and 39 document tests on hosted

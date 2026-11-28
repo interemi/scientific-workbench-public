@@ -338,7 +338,7 @@ extension ScientificWorkbenchTests {
       let job = JobRecord(capability: apt, runDirectory: run.path)
       let result = ProcessResult(exitCode: 2, stdout: "", stderr: "", startedAt: Date(), finishedAt: Date())
       let completed = await JobRunBundleService().finalize(
-        job, completion: .finished(result, cancellationRequested: false), secrets: [], provenance: start
+        job, completion: .finished(result), secrets: [], provenance: start
       )
       let artifact = try #require(completed.artifacts.first { $0.relativePath == JobRunProvenance.filename })
       let data = try Data(contentsOf: artifact.url)

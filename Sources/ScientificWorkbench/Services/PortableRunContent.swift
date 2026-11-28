@@ -11,7 +11,7 @@ enum PortableRunContent {
     guard let text = String(data: data, encoding: .utf8), !text.contains("\0"),
           SecretsRedactor.redact(text, secrets: secrets) == text else { return false }
     let privatePatterns = [
-      #"(?m)(?:^|[\s"'\[({=,;])(?:~?/|file:/|[A-Za-z]:[\\/]|\\\\|\.{1,2}/)"#,
+      #"(?m)(?:^|[\s"'\[({=,;])(?:/(?=[^\s"',;\])}])|~/|file:/|[A-Za-z]:[\\/]|\\\\|\.{1,2}/)"#,
       #"(?i)\b(?:api[_ -]?key|authorization|access[_ -]?token|password|system[_ -]?prompt|user[_ -]?prompt|private[_ -]?prompt|prompt)\b["'\s,:=]"#,
       #"(?i)\b(?:bearer\s+\S+|sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|xox[baprs]-[a-z0-9-]{12,}|AIza[a-z0-9_-]{30,}|AKIA[A-Z0-9]{16})"#,
       #"(?i)-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|://[^\s/@:]+:[^\s/@]+@"#,

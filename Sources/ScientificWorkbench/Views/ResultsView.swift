@@ -487,9 +487,13 @@ struct ArtifactPreview: View {
 
         if artifact.artifactType == "preview_png",
            job.capabilityID == "inspect_fits" {
-          if snapshot.isGeneratedFITS {
-            Text("Synthetic TAN WCS: horizontal right ascension and vertical declination in ICRS, one arcsecond per pixel; pixel unit: adu.")
-              .font(.caption)
+          switch snapshot.fitsPreviewCoordinates {
+          case "wcs":
+            Text("Rendered with WCS axes. See the FITS summary for the coordinate frame and units.").font(.caption)
+          case "pixel":
+            Text("Rendered in image pixel coordinates.").font(.caption)
+          default:
+            Text("The run did not record the coordinate mode of this preview.").font(.caption)
           }
           Text("Display-scaled quicklook only. Check summary.json for WCS and units when present; this image does not establish astrometric calibration.")
             .font(.caption)

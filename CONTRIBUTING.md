@@ -50,6 +50,8 @@ Changes to persisted models require explicit migrations. For a change to a
 scientific workflow, run a synthetic case in a fresh output directory and record
 the expected result, units, tolerance, actual result, and input hashes before
 and after. Include the method and limits of any reference calculation. Report
+how affected parameters are validated and which outcome states are expected
+and observed in relevant successful, warning, or rejected cases. Report
 technical execution and scientific review separately. Missing optional features
 must have a visible explanation without blocking unrelated Core functionality.
 

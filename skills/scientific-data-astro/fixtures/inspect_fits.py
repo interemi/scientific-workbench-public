@@ -587,6 +587,15 @@ def save_simple_preview(np, path, output_path, crop=None):
     if vmin == vmax:
         vmax = vmin + 1.0
 
+    x0, y0 = crop[:2] if crop is not None else (0, 0)
+    height, width = image.shape
+    details = {
+        "status": "rendered",
+        "hdu_index": 0,
+        "region_xywh": [x0, y0, width, height],
+        "coordinates": "pixel",
+        "display_only": True,
+    }
     try:
         import matplotlib
 
@@ -594,12 +603,15 @@ def save_simple_preview(np, path, output_path, crop=None):
         import matplotlib.pyplot as plt
     except ImportError:
         write_grayscale_png(np, image, output_path, vmin, vmax)
-        return 0
+        return details
 
     figure = plt.figure(figsize=(7, 6))
     try:
         axis = figure.add_subplot(111)
-        image_artist = axis.imshow(image, origin="lower", cmap="gray", vmin=vmin, vmax=vmax)
+        extent = (x0 - 0.5, x0 + width - 0.5, y0 - 0.5, y0 + height - 0.5)
+        image_artist = axis.imshow(image, origin="lower", cmap="gray", vmin=vmin, vmax=vmax, extent=extent)
+        axis.set_xlabel("Image x (zero-based pixel)")
+        axis.set_ylabel("Image y (zero-based pixel)")
         axis.set_title("PRIMARY simple FITS fallback")
         figure.colorbar(image_artist, ax=axis, fraction=0.046, pad=0.04)
         figure.tight_layout()
@@ -607,7 +619,7 @@ def save_simple_preview(np, path, output_path, crop=None):
         figure.savefig(output_path, dpi=160)
     finally:
         plt.close(figure)
-    return 0
+    return details
 
 
 def build_summary(np, fits, WCS, path, extra_keys, max_columns, sample_size):
@@ -800,13 +812,13 @@ def main():
                     raise ValueError("The automatic quicklook requires Astropy.")
                 if args.extension not in {None, "0", "PRIMARY", "primary"}:
                     raise ValueError("Simple FITS fallback only supports preview of the primary image.")
-                preview_index = save_simple_preview(np, path, args.preview, crop=crop)
+                details = save_simple_preview(np, path, args.preview, crop=crop)
             else:
                 with fits.open(path, memmap=False) as hdus:
                     details = save_preview(np, WCS, hdus, args.extension, args.preview,
                                            crop=crop, bounded=args.preview_if_available)
-                summary["preview"] = details
-                preview_index = details["hdu_index"]
+            summary["preview"] = details
+            preview_index = details["hdu_index"]
         except (SystemExit, Exception) as exc:
             reason = str(exc) or "Could not render FITS preview"
             if not args.preview_if_available:

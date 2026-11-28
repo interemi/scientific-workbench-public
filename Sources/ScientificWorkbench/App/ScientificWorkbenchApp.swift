@@ -30,7 +30,7 @@ struct ScientificWorkbenchApp: App {
 
   init() {
     let launchOptions = LaunchAutomationOptions.parse(CommandLine.arguments)
-    let store = LaunchSessionStoreFactory.makeStore(options: launchOptions, deferJobHistoryHydration: true)
+    let store = LaunchSessionStoreFactory.makeStoreForLaunch(options: launchOptions, deferJobHistoryHydration: true)
     #if SWB_STARTUP_BUDGET
     StartupBudgetProbe.observe(store)
     #endif

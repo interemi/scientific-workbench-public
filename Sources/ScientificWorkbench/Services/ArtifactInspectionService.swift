@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum ArtifactRole: String, Sendable {
@@ -29,14 +30,14 @@ struct ArtifactInspectionService {
     self.homeDirectory = homeDirectory
   }
 
-  func inspect(_ artifact: Artifact, in job: JobRecord) -> ArtifactInspection {
+  func inspect(_ artifact: Artifact, in job: JobRecord, trustedManifestHashes: Set<String>? = nil) -> ArtifactInspection {
     let (root, file) = resolvedLocation(of: artifact, in: job)
     let inside = isInside(file, root: root)
     let values = inside ? try? file.resourceValues(forKeys: [
       .isRegularFileKey, .fileSizeKey, .contentModificationDateKey
     ]) : nil
     let readable = values?.isRegularFile == true
-    let recorded = inside ? manifestOutput(for: file, root: root) : nil
+    let recorded = inside ? manifestOutput(for: file, root: root, trustedHashes: trustedManifestHashes) : nil
     return ArtifactInspection(
       role: role(for: artifact),
       isInsideRun: inside,
@@ -85,17 +86,21 @@ struct ArtifactInspectionService {
     return .result
   }
 
-  private func manifestOutput(for file: URL, root: URL) -> (size: Int64?, sha256: String?)? {
+  private func manifestOutput(for file: URL, root: URL, trustedHashes: Set<String>?) -> (size: Int64?, sha256: String?)? {
     let manifest = root.appendingPathComponent("manifest.json").resolvingSymlinksInPath()
     guard isInside(manifest, root: root),
-          (try? manifest.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-          let handle = try? FileHandle(forReadingFrom: manifest) else { return nil }
-    defer { try? handle.close() }
-    guard let data = try? handle.read(upToCount: maximumManifestBytes + 1),
-          data.count <= maximumManifestBytes,
-          let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let captured = BoundedProcessOutput.read(at: manifest, maximumBytes: maximumManifestBytes),
+          !captured.wasTruncated else { return nil }
+    let data = Data(captured.text.utf8)
+    guard data.count == captured.totalBytes else { return nil }
+    if let trustedHashes {
+      let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      guard trustedHashes.contains(hash) else { return nil }
+    }
+    guard let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let outputs = document["outputs"] as? [[String: Any]] else { return nil }
 
+    var match: (size: Int64?, sha256: String?)?
     for output in outputs {
       guard let rawPath = output["path"] as? String else { continue }
       let candidate: URL
@@ -108,13 +113,14 @@ struct ArtifactInspectionService {
       }
       let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
       guard isInside(resolved, root: root), resolved.path == file.path else { continue }
+      guard match == nil else { return nil }
       let size = (output["size_bytes"] as? NSNumber)?.int64Value
       let rawHash = output["sha256"] as? String
       let hash = rawHash?.count == 64 && rawHash?.allSatisfy(\.isHexDigit) == true
         ? rawHash?.lowercased() : nil
-      return (size: size.flatMap { $0 >= 0 ? $0 : nil }, sha256: hash)
+      match = (size: size.flatMap { $0 >= 0 ? $0 : nil }, sha256: hash)
     }
-    return nil
+    return match
   }
 
   private func resolvedLocation(of artifact: Artifact, in job: JobRecord) -> (root: URL, file: URL) {

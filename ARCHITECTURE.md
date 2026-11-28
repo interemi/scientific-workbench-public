@@ -461,7 +461,12 @@ Rules:
 11. `ToolEnvelopeParser` reads structured status, warnings, errors, app hints, and next actions.
 12. `JobRunBundleService` consumes summary/manifest metadata, writes redacted command/stdout/stderr sidecars, and `ArtifactDiscovery` indexes typed outputs.
 13. `WorkbenchStore` writes a workflow summary Markdown file with read-only inputs, job statuses, indexed artifacts, PDF deliverables, and the safety note.
-14. `WorkbenchStore` persists schema-2 job history under `<output root>/.scientificworkbench/jobs.json` so completed jobs survive app relaunches.
+14. `WorkbenchStore` saves each job to the history in the output root captured when the job begins.
+    Schema 3 keeps small histories in `<output root>/.scientificworkbench/jobs.json`.
+    Once a history exceeds 8 MiB, that file indexes per-job records in `job-records/`.
+    Jobs and logs are retained independently, and individual job updates replace the index atomically.
+    The migration archives the exact original schema 1 or 2 index before writing schema 3.
+    Named acceptance sessions keep history and workflow state in their own Application Support directory.
 15. `WorkbenchStore` records per-step workflow execution state so a user can edit or disable a failed step and run the remaining steps from the last successful checkpoint.
 16. `WorkbenchStore` persists the schema-2 active plan and workflow checkpoints under `<output root>/.scientificworkbench/agent_state.json`.
 17. UI shows jobs/results, per-step plan status, `Run Remaining`, and the latest workflow summary from Chat.
@@ -488,6 +493,7 @@ Outputs:
 - Must be written under `outputRootPath`.
 - Each job has its own run directory.
 - Job history is persisted under `<output root>/.scientificworkbench/jobs.json` and can be reloaded, revealed, or cleared from Jobs.
+  For segmented histories, keep `job-records/` alongside the index when copying or backing up history.
 - Schema-1 job/agent state is migrated explicitly. Before any migration or
   recovery rewrite, the exact original is copied to
   `<output root>/.scientificworkbench/recovery/` and retained.

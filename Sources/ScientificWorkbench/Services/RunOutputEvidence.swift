@@ -22,7 +22,7 @@ enum RunEvidenceUnavailable: Error, Sendable {
 struct RunOutputEvidence {
   let url: URL
   let source: String
-  private let outputs: [JobRunProvenance.Output]
+  private let output: JobRunProvenance.Output
 
   init(artifact: Artifact, job: JobRecord) throws {
     guard job.status == .succeeded else { throw RunEvidenceUnavailable.unfinishedJob }
@@ -33,13 +33,33 @@ struct RunOutputEvidence {
     let root = FilesystemPath.canonicalURL(job.runDirectory)
     let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
     url = FilesystemPath.canonicalURL(preview.path)
-    guard url.path.hasPrefix(prefix) else { throw RunEvidenceUnavailable.missingArtifact }
+    guard url.path.hasPrefix(prefix),
+          url.path.dropFirst(prefix.count) == artifact.relativePath else {
+      throw RunEvidenceUnavailable.missingArtifact
+    }
     source = String(url.path.dropFirst(prefix.count))
 
     guard let provenance = Self.provenance(for: job), provenance.status == .succeeded else {
       throw RunEvidenceUnavailable.missingProvenance
     }
-    outputs = provenance.outputs
+    let candidates: [JobRunProvenance.Output]
+    if provenance.outputs.contains(where: { $0.relativePathSHA256 != nil }) {
+      guard let digest = RunProvenanceService.outputPathDigest(url, under: root) else {
+        throw RunEvidenceUnavailable.missingProvenance
+      }
+      candidates = provenance.outputs.filter { $0.relativePathSHA256 == digest }
+    } else {
+      // Older provenance has no path binding. Require a manifest whose bytes were also retained.
+      let hashes = Set(provenance.outputs.compactMap(\.fingerprint.sha256))
+      guard let hash = inspection.inspect(artifact, in: job, trustedManifestHashes: hashes).recordedSHA256 else {
+        throw RunEvidenceUnavailable.missingProvenance
+      }
+      candidates = provenance.outputs.filter { $0.fingerprint.sha256 == hash }
+    }
+    guard candidates.count == 1, let recorded = candidates.first else {
+      throw RunEvidenceUnavailable.missingProvenance
+    }
+    output = recorded
   }
 
   static func provenance(for job: JobRecord) -> JobRunProvenance? {
@@ -56,7 +76,7 @@ struct RunOutputEvidence {
   }
 
   func matches(_ fingerprint: RunFileFingerprint) -> Bool {
-    fingerprint.state == .recorded && outputs.contains { $0.fingerprint == fingerprint }
+    fingerprint.state == .recorded && output.fingerprint == fingerprint
   }
 
   static func readJSON(at url: URL) -> Data? {

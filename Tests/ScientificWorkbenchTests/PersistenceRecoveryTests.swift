@@ -55,7 +55,7 @@ extension ScientificWorkbenchTests {
     #expect(recovered.status == .cancelled)
     #expect(recovered.artifacts.count == 1)
     #expect(recovered.nextActions.count == 1)
-    #expect(store.persistenceRecoveryNotice?.contains("migrated schema 1 to 2") == true)
+    #expect(store.persistenceRecoveryNotice?.contains("migrated schema 1 to \(JobHistoryStore.currentVersion)") == true)
     #expect(store.persistenceRecoveryNotice?.contains("discarded 1 invalid record") == true)
     #expect(store.persistenceRecoveryNotice?.contains("duplicate identifier") == true)
 

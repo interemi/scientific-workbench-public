@@ -25,7 +25,7 @@ struct JobRunCapture: Sendable {
 
 struct JobRunBundleService {
   enum Completion: Sendable {
-    case finished(ProcessResult, cancellationRequested: Bool)
+    case finished(ProcessResult)
     case interrupted(InterruptedProcessOutput?)
   }
 
@@ -44,21 +44,24 @@ struct JobRunBundleService {
         var job = record
         var fallbackEnvelope: ToolEnvelope?
         let retainedLogs: Set<RunLogStream>
+        let logRetentionFailures: Set<RunLogStream>
 
         switch completion {
-        case let .finished(result, _):
+        case let .finished(result):
           fallbackEnvelope = parser.parse(result.stdout)
           job.stdout = redact(result.stdout)
           job.stderr = redact(result.stderr)
           job.exitCode = result.exitCode
           job.finishedAt = result.finishedAt
           retainedLogs = result.retainedLogs
+          logRetentionFailures = result.logRetentionFailures
         case .interrupted(let partial):
           if let partial {
             job.stdout = redact(partial.stdout)
             job.stderr = redact(partial.stderr)
           }
           retainedLogs = partial?.retainedLogs ?? []
+          logRetentionFailures = partial?.logRetentionFailures ?? []
         }
 
         writeCaptureFiles(
@@ -69,8 +72,8 @@ struct JobRunBundleService {
           retaining: retainedLogs
         )
         hydrate(&job, fallbackEnvelope: fallbackEnvelope, redact: redact)
-        if case let .finished(result, cancellationRequested) = completion {
-          if cancellationRequested {
+        if case let .finished(result) = completion {
+          if result.wasCancelled {
             job.status = .cancelled
             job.message = "Run cancelled by user."
           } else {
@@ -87,6 +90,9 @@ struct JobRunBundleService {
         }
         writeNextStepsIfMissing(for: job)
         let envelope = hydrate(&job, fallbackEnvelope: fallbackEnvelope, redact: redact)
+        for stream in [RunLogStream.stdout, .stderr] where logRetentionFailures.contains(stream) {
+          job.warnings.append("Could not retain the full \(stream.fileName) log. A bounded redacted excerpt was used when available.")
+        }
         if let provenance {
           do {
             let artifact = try RunProvenanceService().write(start: provenance, job: job, envelope: envelope)

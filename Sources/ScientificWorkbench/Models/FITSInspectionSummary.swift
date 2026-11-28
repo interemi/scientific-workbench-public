@@ -111,10 +111,10 @@ struct FITSInspectionSummary: Decodable, Sendable {
 
   static func load(from url: URL) -> FITSInspectionSummary? {
     let maximumBytes = 1_000_000
-    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-    defer { try? handle.close() }
-    guard let data = try? handle.read(upToCount: maximumBytes + 1),
-          data.count <= maximumBytes else { return nil }
+    guard let captured = BoundedProcessOutput.read(at: url, maximumBytes: maximumBytes),
+          !captured.wasTruncated else { return nil }
+    let data = Data(captured.text.utf8)
+    guard data.count == captured.totalBytes else { return nil }
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     guard let envelope = try? decoder.decode(Envelope.self, from: data),

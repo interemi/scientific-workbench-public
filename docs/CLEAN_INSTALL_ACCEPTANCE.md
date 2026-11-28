@@ -43,8 +43,8 @@ synthetic data and retain every failure. Do not edit earlier reports.
 | Run `run_portable_core.py` | verification.json, logs, and manifest | Pending |
 | Build and open the app | Build log and screenshot without personal data | Pending |
 | Configure root, Python, and output | Available catalog and Setup Checklist | Pending |
-| Prepare a synthetic table or FITS | Selected example, expected values, and direct-run command; use Dry Run only for a Chat-generated plan | Pending |
-| Run from the interface | Final job, command, manifest, and accessible artifacts | Pending |
+| Prepare a synthetic table or FITS | Selected synthetic input and expected values | Pending |
+| Run from the interface | Final job in Jobs, its recorded command, manifest, and accessible artifacts. Use Dry Run only for a Chat-generated plan | Pending |
 | Inspect results | Expected values/units checked against the fixture | Pending |
 | Cancel a synthetic workflow | Cancelled job with no remaining owned child process | Pending |
 | Close and reopen the app | Recoverable history and artifacts | Pending |

@@ -48,14 +48,13 @@ extension ScientificWorkbenchTests {
 
     let outputRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("Scientific-Workbench-Acceptance-\(UUID().uuidString)", isDirectory: true)
-    let exampleRoot = outputRoot.deletingLastPathComponent()
-      .appendingPathComponent("\(outputRoot.lastPathComponent)-examples", isDirectory: true)
+    let acceptanceRoot = outputRoot.appendingPathComponent("acceptance-sessions")
+    let exampleRoot = acceptanceRoot.appendingPathComponent("\(sessionName)/examples", isDirectory: true)
     defer {
       try? FileManager.default.removeItem(at: outputRoot)
-      try? FileManager.default.removeItem(at: exampleRoot)
     }
     let previousStandardRoot = UserDefaults.standard.string(forKey: "outputRootPath")
-    let options = LaunchAutomationOptions.parse([
+    var options = LaunchAutomationOptions.parse([
       "Scientific Workbench",
       "--agent-persistent-isolated-session", sessionName,
       "--agent-output-root", outputRoot.path,
@@ -70,8 +69,10 @@ extension ScientificWorkbenchTests {
       "Scientific Workbench", "--agent-persistent-isolated-session"
     ]).persistentIsolatedSessionName == "")
 
-    let firstStore = LaunchSessionStoreFactory.makeStore(options: options)
-    #expect(firstStore.outputRootPath == outputRoot.path)
+    let separateOutput = outputRoot.appendingPathComponent("outputs", isDirectory: true)
+    options.outputRootPath = separateOutput.path
+    let firstStore = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptanceRoot)
+    #expect(firstStore.outputRootPath == separateOutput.path)
     #expect(firstStore.skillRootPath == options.skillRootPath)
     #expect(firstStore.pythonExecutable == options.pythonExecutable)
     #expect(firstStore.aiProvider == .ollama)
@@ -95,11 +96,35 @@ extension ScientificWorkbenchTests {
     #expect(prepared.directory.deletingLastPathComponent() == exampleRoot)
     #expect(prepared.inputPaths.allSatisfy { $0.hasPrefix(exampleRoot.path + "/") })
 
-    let secondStore = LaunchSessionStoreFactory.makeStore(options: options)
-    #expect(secondStore.outputRootPath == outputRoot.path)
+    let normalHistory = separateOutput.appendingPathComponent(".scientificworkbench/jobs.json")
+    let namedHistory = exampleRoot.deletingLastPathComponent().appendingPathComponent("state/jobs.json")
+    var normalJob = JobRecord(capability: sampleCapability(), runDirectory: separateOutput.path + "/normal")
+    normalJob.status = .succeeded
+    var namedJob = JobRecord(capability: sampleCapability(), runDirectory: separateOutput.path + "/named")
+    namedJob.status = .succeeded
+    try JobHistoryStore().persist(jobs: [normalJob], to: normalHistory)
+    try JobHistoryStore().persist(jobs: [namedJob], to: namedHistory)
+    let original = try Data(contentsOf: normalHistory)
+    let changedOutput = outputRoot.appendingPathComponent("new-outputs", isDirectory: true)
+    firstStore.outputRootPath = changedOutput.path
+    #expect(firstStore.persistSettings())
+    #expect(firstStore.credentialsAreSessionOnly)
+
+    let secondStore = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptanceRoot)
+    #expect(secondStore.outputRootPath == changedOutput.path)
+    #expect(secondStore.jobs.map(\.id) == [namedJob.id])
     #expect(secondStore.skillRootPath == options.skillRootPath)
     #expect(secondStore.pythonExecutable == options.pythonExecutable)
     #expect(UserDefaults.standard.string(forKey: "outputRootPath") == previousStandardRoot)
+    let anotherName = sessionName + "_2"
+    defer {
+      let otherSuite = "com.interemi.scientific-workbench.acceptance.\(anotherName)"
+      UserDefaults(suiteName: otherSuite)?.removePersistentDomain(forName: otherSuite)
+    }
+    options.persistentIsolatedSessionName = anotherName
+    let thirdStore = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptanceRoot)
+    #expect(thirdStore.jobs.isEmpty)
+    #expect(try Data(contentsOf: normalHistory) == original)
   }
 
   @Test

@@ -53,6 +53,13 @@ extension ScientificWorkbenchTests {
     let defaults = UserDefaults(suiteName: "Scientific-Workbench-Captured-Inputs-\(UUID())")!
     let output = root.appendingPathComponent("output").path
     let futureOutput = root.appendingPathComponent("future-output").path
+    let historyA = URL(fileURLWithPath: output).appendingPathComponent(".scientificworkbench/jobs.json")
+    let historyB = URL(fileURLWithPath: futureOutput).appendingPathComponent(".scientificworkbench/jobs.json")
+    let stateA = historyA.deletingLastPathComponent().appendingPathComponent("agent_state.json")
+    var previousB = JobRecord(capability: sampleCapability(), runDirectory: futureOutput + "/earlier-run")
+    previousB.status = .succeeded
+    try JobHistoryStore().persist(jobs: [previousB], to: historyB)
+    let originalHistoryB = try Data(contentsOf: historyB)
     defaults.set(output, forKey: "outputRootPath")
     defaults.set(root.appendingPathComponent("skill").path, forKey: "skillRootPath")
     let store = WorkbenchStore(loadSecrets: false, defaults: defaults, loadPersistedState: false)
@@ -102,6 +109,9 @@ extension ScientificWorkbenchTests {
     #expect(FilesystemPath.canonicalURL(summaryPath).path.hasPrefix(FilesystemPath.canonicalURL(output).path + "/"))
     #expect(try Data(contentsOf: original) == originalBytes)
     #expect(try Data(contentsOf: another) == anotherBytes)
+    #expect(try JobHistoryStore().load(from: historyA)?.map(\.status) == [.succeeded, .succeeded])
+    #expect(try AgentStateStore().load(from: stateA)?.lastWorkflowSummaryPath == summaryPath)
+    #expect(try Data(contentsOf: historyB) == originalHistoryB)
 
     let firstSummaryBytes = try Data(contentsOf: URL(fileURLWithPath: summaryPath))
     let rerun = await store.runAgentPlan()
@@ -115,5 +125,9 @@ extension ScientificWorkbenchTests {
     #expect(store.jobs.filter { firstJobIDs.contains($0.id) }.allSatisfy { store.workflowRunID(for: $0) == nil })
     #expect(store.jobs.filter { !firstJobIDs.contains($0.id) }.allSatisfy { store.workflowRunID(for: $0) == secondRunID })
     #expect(try Data(contentsOf: URL(fileURLWithPath: summaryPath)) == firstSummaryBytes)
+    let reopenedB = try #require(try JobHistoryStore().load(from: historyB))
+    #expect(reopenedB.count == 3)
+    #expect(reopenedB.contains { $0.id == previousB.id })
+    #expect(Set(reopenedB.map(\.id)).isDisjoint(with: firstJobIDs))
   }
 }

@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 struct JobHistoryLoadResult: Sendable {
@@ -7,13 +9,18 @@ struct JobHistoryLoadResult: Sendable {
 }
 
 struct JobHistoryStore {
-  static let currentVersion = 2
+  struct RestoredChange: Sendable {
+    let expected: JobRecord
+    let updated: JobRecord
+  }
+  static let currentVersion = 3
+  var inlineByteLimit = 8 * 1_024 * 1_024
 
   func load(from url: URL) throws -> [JobRecord]? {
     try loadRecovering(from: url)?.jobs
   }
 
-  func loadRecovering(from url: URL) throws -> JobHistoryLoadResult? {
+  func loadRecovering(from url: URL, normalizingInterrupted: Bool = true) throws -> JobHistoryLoadResult? {
     guard let data = try PersistenceFileAccess.readData(from: url, options: []) else { return nil }
     let object = try PersistenceFileAccess.jsonObject(from: data, kind: "job history")
     let version = try PersistenceFileAccess.schemaVersion(
@@ -21,7 +28,8 @@ struct JobHistoryStore {
       kind: "job history",
       currentVersion: Self.currentVersion
     )
-    guard let rawJobs = object["jobs"] as? [Any] else {
+    let segmented = try segmentedIndex(object, at: url)
+    guard segmented != nil || object["jobs"] is [Any] else {
       throw PersistenceStoreError.missingCollection("job history")
     }
 
@@ -38,10 +46,22 @@ struct JobHistoryStore {
     var jobs: [JobRecord] = []
     var indexesByID: [JobRecord.ID: Int] = [:]
 
-    for (offset, rawJob) in rawJobs.enumerated() {
+    let decoded: [Result<JobRecord, Error>]
+    if let segmented {
+      // A missing segment leaves the index untouched so it can be restored and retried.
+      decoded = try segmented.order.map { id in
+        guard let digest = segmented.segments[id] else { throw SegmentUnavailable(identifier: id.uuidString) }
+        return .success(try readSegment(id: id, digest: digest, for: url))
+      }
+    } else {
+      decoded = (object["jobs"] as? [Any] ?? []).map { raw in
+        Result { try PersistenceFileAccess.decode(JobRecord.self, from: raw) }
+      }
+    }
+    for (offset, record) in decoded.enumerated() {
       do {
-        var job = try PersistenceFileAccess.decode(JobRecord.self, from: rawJob)
-        let normalization = Self.normalizedLoadedJob(job)
+        var job = try record.get()
+        let normalization = Self.normalizedLoadedJob(job, normalizingInterrupted: normalizingInterrupted)
         job = normalization.job
         diagnostics.duplicateIdentifierCount += normalization.removedDuplicateIdentifiers
         diagnostics.normalizedInterruptedCount += normalization.normalizedInterrupted ? 1 : 0
@@ -68,35 +88,78 @@ struct JobHistoryStore {
   }
 
   func persist(jobs: [JobRecord], to url: URL) throws {
-    try PersistenceFileAccess.validateWriteTarget(url)
-    let data = try encodedHistory(jobs, for: url)
-    try FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(),
-      withIntermediateDirectories: true
-    )
-    try data.write(to: url, options: [.atomic])
+    try withWriteLock(at: url) {
+      try PersistenceFileAccess.validateWriteTarget(url)
+      try write(jobs, to: url)
+    }
+  }
+
+  func upsert(
+    _ job: JobRecord, at url: URL, insertIfMissing: Bool = true, restored: [RestoredChange] = []
+  ) throws {
+    try withWriteLock(at: url) {
+      let previous = try PersistenceFileAccess.readData(from: url)
+      if let previous, let index = try segmentedIndex(
+        PersistenceFileAccess.jsonObject(from: previous, kind: "job history"), at: url
+      ) {
+        var updated = index
+        guard insertIfMissing || updated.segments[job.id] != nil else { return }
+        for change in restored where change.updated.id != job.id {
+          let id = change.updated.id
+          if let digest = updated.segments[id], try readSegment(id: id, digest: digest, for: url) == change.expected {
+            updated.segments[id] = try writeSegment(change.updated, for: url)
+          }
+        }
+        if updated.segments[job.id] == nil { updated.order.insert(job.id, at: 0) }
+        updated.segments[job.id] = try writeSegment(Self.deduplicatedIdentifiers(in: job).job, for: url)
+        try writeIndex(updated, at: url)
+        return
+      }
+      let loaded = try loadRecovering(from: url, normalizingInterrupted: false)
+      var records = loaded?.jobs ?? []
+      let restoredByID = Dictionary(uniqueKeysWithValues: restored.map { ($0.updated.id, $0) })
+      records = records.map { record in
+        guard let change = restoredByID[record.id], record == change.expected else { return record }
+        return change.updated
+      }
+      if let index = records.firstIndex(where: { $0.id == job.id }) {
+        records[index] = job
+      } else {
+        guard insertIfMissing else { return }
+        records.insert(job, at: 0)
+      }
+      if let loaded, loaded.diagnostics.requiresRewrite, let previous {
+        let reason = loaded.diagnostics.sourceVersion == Self.currentVersion
+          ? "recovery" : "migration-v\(loaded.diagnostics.sourceVersion)"
+        _ = try preserveOriginal(at: url, source: previous, reason: reason)
+      }
+      try write(records, to: url)
+    }
   }
 
   func rewriteRecovered(_ result: JobHistoryLoadResult, source: Data, at url: URL) throws -> URL {
-    let replacement = try encodedHistory(result.jobs, for: url)
+    try withWriteLock(at: url) {
+      let reason = result.diagnostics.sourceVersion == Self.currentVersion
+        ? "recovery" : "migration-v\(result.diagnostics.sourceVersion)"
+      let archiveURL = try preserveOriginal(at: url, source: source, reason: reason)
+      try write(result.jobs, to: url)
+      return archiveURL
+    }
+  }
+
+  private func preserveOriginal(at url: URL, source: Data, reason: String) throws -> URL {
     guard try PersistenceFileAccess.readData(from: url) == source else {
       throw PersistenceStoreError.changedDuringRecovery(url.path)
     }
-    let archiveURL = try PersistenceRecoveryArchive().preserveOriginal(
-      at: url,
-      reason: result.diagnostics.sourceVersion == Self.currentVersion
-        ? "recovery"
-        : "migration-v\(result.diagnostics.sourceVersion)"
-    )
+    let archiveURL = try PersistenceRecoveryArchive().preserveOriginal(at: url, reason: reason)
     guard try PersistenceFileAccess.readData(from: archiveURL) == source,
           try PersistenceFileAccess.readData(from: url) == source else {
       throw PersistenceStoreError.changedDuringRecovery(url.path)
     }
-    try replacement.write(to: url, options: [.atomic])
     return archiveURL
   }
 
-  private func encodedHistory(_ jobs: [JobRecord], for url: URL) throws -> Data {
+  private func write(_ jobs: [JobRecord], to url: URL) throws {
     let normalized = Self.uniqueJobs(jobs).map(\.job)
     let payload = JobHistoryPayload(
       version: Self.currentVersion,
@@ -104,8 +167,99 @@ struct JobHistoryStore {
       jobs: normalized
     )
     let data = try JSONEncoder.scientificWorkbench.encode(payload)
+    if data.count <= inlineByteLimit {
+      try data.write(to: url, options: [.atomic])
+    } else {
+      var index = SegmentedIndex()
+      for job in normalized {
+        index.order.append(job.id)
+        index.segments[job.id] = try writeSegment(job, for: url)
+      }
+      try writeIndex(index, at: url)
+    }
+  }
+
+  private struct SegmentedIndex: Codable {
+    var version = JobHistoryStore.currentVersion
+    var segments: [UUID: String] = [:]
+    var order: [UUID] = []
+  }
+
+  private struct SegmentUnavailable: LocalizedError {
+    let identifier: String
+    var errorDescription: String? { "The retained job history segment is missing or unreadable: \(identifier)." }
+  }
+
+  private func segmentedIndex(_ object: [String: Any], at url: URL) throws -> SegmentedIndex? {
+    guard object["segments"] != nil else { return nil }
+    let version = try PersistenceFileAccess.schemaVersion(in: object, kind: "job history", currentVersion: Self.currentVersion)
+    guard version == 3, let index = try? PersistenceFileAccess.decode(SegmentedIndex.self, from: object),
+          index.order.count == index.segments.count, Set(index.order) == Set(index.segments.keys) else {
+      throw SegmentUnavailable(identifier: url.lastPathComponent)
+    }
+    return index
+  }
+
+  private func segmentURL(id: UUID, digest: String, for url: URL) throws -> URL {
+    guard digest.utf8.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+      throw SegmentUnavailable(identifier: id.uuidString)
+    }
+    let directory = url.deletingLastPathComponent().appendingPathComponent("job-records", isDirectory: true)
+    if let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+       values.isSymbolicLink == true || values.isDirectory == false {
+      throw PersistenceStoreError.unsafeFileType(directory.path)
+    }
+    return directory.appendingPathComponent("\(id.uuidString)-\(digest).json")
+  }
+
+  private func readSegment(id: UUID, digest: String, for url: URL) throws -> JobRecord {
+    let file = try segmentURL(id: id, digest: digest, for: url)
+    guard let data = try PersistenceFileAccess.readData(from: file), fingerprint(data) == digest,
+          let record = try? JSONDecoder.scientificWorkbench.decode(JobRecord.self, from: data), record.id == id else {
+      throw SegmentUnavailable(identifier: id.uuidString)
+    }
+    return record
+  }
+
+  private func writeSegment(_ job: JobRecord, for url: URL) throws -> String {
+    let data = try JSONEncoder.scientificWorkbench.encode(job)
+    let digest = fingerprint(data)
+    let file = try segmentURL(id: job.id, digest: digest, for: url)
+    try PersistenceFileAccess.validateSize(data.count, at: file)
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if try PersistenceFileAccess.readData(from: file) != data {
+      try PersistenceFileAccess.validateWriteTarget(file)
+      try data.write(to: file, options: [.atomic])
+    }
+    return digest
+  }
+
+  private func writeIndex(_ index: SegmentedIndex, at url: URL) throws {
+    let data = try JSONEncoder.scientificWorkbench.encode(index)
     try PersistenceFileAccess.validateSize(data.count, at: url)
-    return data
+    // Readers of the previous index can still read the immutable files it references.
+    try data.write(to: url, options: [.atomic])
+  }
+
+  private func fingerprint(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func withWriteLock<T>(at url: URL, _ operation: () throws -> T) throws -> T {
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let lock = directory.appendingPathComponent("jobs.lock")
+    let fd = open(lock.path, O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+      throw PersistenceStoreError.unsafeFileType(lock.path)
+    }
+    while flock(fd, LOCK_EX) != 0 {
+      guard errno == EINTR else { throw CocoaError(.fileWriteUnknown) }
+    }
+    return try operation()
   }
 
   private static func uniqueJobs(_ jobs: [JobRecord]) -> [(job: JobRecord, index: Int)] {
@@ -126,12 +280,12 @@ struct JobHistoryStore {
   }
 
   private static func normalizedLoadedJob(
-    _ source: JobRecord
+    _ source: JobRecord, normalizingInterrupted: Bool
   ) -> (job: JobRecord, removedDuplicateIdentifiers: Int, normalizedInterrupted: Bool) {
     let deduplication = deduplicatedIdentifiers(in: source)
     var job = deduplication.job
 
-    let wasInterrupted = job.status == .queued || job.status == .running
+    let wasInterrupted = normalizingInterrupted && (job.status == .queued || job.status == .running)
     if wasInterrupted {
       job.status = .cancelled
       job.finishedAt = job.finishedAt ?? Date()
