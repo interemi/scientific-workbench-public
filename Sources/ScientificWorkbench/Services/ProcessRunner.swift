@@ -130,12 +130,19 @@ enum ProcessEnvironmentKeyPolicy {
 }
 
 actor ProcessRunner {
+  typealias GroupFactory = @Sendable (ProcessCommand, [String: String], FileHandle?, FileHandle, FileHandle)
+    throws -> any ProcessGroupControlling
+
+  private enum CancellationState {
+    case stopping, escalationExhausted
+  }
+
   static let defaultTimeoutSeconds: TimeInterval = 30 * 60
   static let defaultMaximumCapturedOutputBytes = 4 * 1024 * 1024
   static let defaultMaximumTemporaryOutputBytesPerStream = 256 * 1024 * 1024
 
-  private var activeProcesses: [UUID: (process: ProcessGroupProcess, deadline: ContinuousClock.Instant?)] = [:]
-  private var cancelledProcesses: Set<UUID> = []
+  private var activeProcesses: [UUID: (process: any ProcessGroupControlling, deadline: ContinuousClock.Instant?)] = [:]
+  private var cancellationStates: [UUID: CancellationState] = [:]
   private var cancellationGeneration: UInt64 = 0
   private var isShuttingDown = false
   private var pendingRuns = 0
@@ -144,6 +151,7 @@ actor ProcessRunner {
   private let maximumCapturedOutputBytes: Int
   private let maximumTemporaryOutputBytesPerStream: Int
   private let deadlineClock: @Sendable () -> ContinuousClock.Instant
+  private let makeGroup: GroupFactory
   private let parentEnvironment: @Sendable () -> [String: String]
 
   init(
@@ -151,6 +159,11 @@ actor ProcessRunner {
     maximumCapturedOutputBytes: Int = ProcessRunner.defaultMaximumCapturedOutputBytes,
     maximumTemporaryOutputBytesPerStream: Int = ProcessRunner.defaultMaximumTemporaryOutputBytesPerStream,
     deadlineClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+    makeGroup: @escaping GroupFactory = { command, environment, stdin, stdout, stderr in
+      try ProcessGroupProcess(executable: command.executable, arguments: command.arguments,
+        workingDirectory: command.workingDirectory, environment: environment, standardInput: stdin,
+        standardOutput: stdout, standardError: stderr)
+    },
     parentEnvironment: @escaping @Sendable () -> [String: String] = {
       ProcessInfo.processInfo.environment
     }
@@ -159,19 +172,23 @@ actor ProcessRunner {
     self.maximumCapturedOutputBytes = max(256, maximumCapturedOutputBytes)
     self.maximumTemporaryOutputBytesPerStream = max(1, maximumTemporaryOutputBytesPerStream)
     self.deadlineClock = deadlineClock
+    self.makeGroup = makeGroup
     self.parentEnvironment = parentEnvironment
   }
 
   func cancelAll() async {
     cancellationGeneration &+= 1
     let now = deadlineClock()
-    let running = activeProcesses.filter { _, active in
-      guard active.deadline.map({ now < $0 }) ?? true else { return false }
+    let running = activeProcesses.filter { id, active in
+      guard cancellationStates[id] == nil, active.deadline.map({ now < $0 }) ?? true else { return false }
       return (try? active.process.poll()) == true || active.process.groupIsAlive()
     }
-    cancelledProcesses.formUnion(running.keys)
-    for active in running.values {
-      await stop(active.process)
+    for id in running.keys { cancellationStates[id] = .stopping }
+    for (id, active) in running {
+      let stopped = await stop(active.process)
+      if !stopped, activeProcesses[id] != nil {
+        cancellationStates[id] = .escalationExhausted
+      }
     }
   }
 
@@ -229,26 +246,23 @@ actor ProcessRunner {
     }
 
     let processID = UUID()
-    let process = try ProcessGroupProcess(
-      executable: command.executable,
-      arguments: command.arguments,
-      workingDirectory: command.workingDirectory,
-      environment: Self.sanitizedEnvironment(
+    let process = try makeGroup(
+      command,
+      Self.sanitizedEnvironment(
         parent: parentEnvironment(),
         policy: command.environmentPolicy,
         overrides: command.environmentOverrides
       ),
-      standardInput: stdinHandle,
-      standardOutput: stdoutHandle,
-      standardError: stderrHandle
+      stdinHandle, stdoutHandle, stderrHandle
     )
     activeProcesses[processID] = (process, deadline)
     defer {
       activeProcesses[processID] = nil
-      cancelledProcesses.remove(processID)
+      cancellationStates[processID] = nil
     }
     do {
       while true {
+        if cancellationStates[processID] == .escalationExhausted { break }
         let parentIsRunning = try process.poll()
         let groupIsAlive = process.groupIsAlive()
         if let stream = Self.outputStreamExceedingLimit(
@@ -256,6 +270,7 @@ actor ProcessRunner {
           stderrURL: stderrURL,
           limitBytes: maximumTemporaryOutputBytesPerStream
         ) {
+          if cancellationStates[processID] != nil { throw ProcessRunnerError.cancelled }
           throw ProcessRunnerError.outputLimitExceeded(
             stream: stream,
             limitBytes: maximumTemporaryOutputBytesPerStream
@@ -266,7 +281,7 @@ actor ProcessRunner {
         if Task.isCancelled || isShuttingDown {
           throw ProcessRunnerError.cancelled
         }
-        if let deadline, deadlineClock() >= deadline, !cancelledProcesses.contains(processID) {
+        if let deadline, deadlineClock() >= deadline, cancellationStates[processID] == nil {
           throw ProcessRunnerError.timedOut(timeoutSeconds)
         }
         do {
@@ -277,20 +292,21 @@ actor ProcessRunner {
       }
     } catch {
       activeProcesses[processID] = nil
-      await stop(process)
+      let stopped = await stop(process)
       await onProcessExit?()
       if archive != nil || onInterrupted != nil {
         let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
         await onInterrupted?(InterruptedProcessOutput(
           stdout: capture.stdout.text, stderr: capture.stderr.text, retainedLogs: capture.retainedLogs,
-          logRetentionFailures: capture.logRetentionFailures
+          logRetentionFailures: capture.logRetentionFailures, processGroupStillRunning: !stopped
         ))
       }
       throw error
     }
 
     let finishedAt = Date()
-    let wasCancelled = cancelledProcesses.contains(processID)
+    let wasCancelled = cancellationStates[processID] != nil
+    let processGroupStillRunning = cancellationStates[processID] == .escalationExhausted && process.groupIsAlive()
     activeProcesses[processID] = nil
     await onProcessExit?()
     let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
@@ -306,7 +322,8 @@ actor ProcessRunner {
       stderrWasTruncated: capture.stderr.wasTruncated,
       retainedLogs: capture.retainedLogs,
       logRetentionFailures: capture.logRetentionFailures,
-      wasCancelled: wasCancelled
+      wasCancelled: wasCancelled,
+      processGroupStillRunning: processGroupStillRunning
     )
   }
 
@@ -361,7 +378,7 @@ actor ProcessRunner {
     )
   }
 
-  private func stop(_ process: ProcessGroupProcess) async {
+  private func stop(_ process: any ProcessGroupControlling) async -> Bool {
     let escalation: [(signal: Int32, waitNanoseconds: UInt64)] = [
       (SIGTERM, 500_000_000),
       (SIGINT, 500_000_000),
@@ -371,14 +388,15 @@ actor ProcessRunner {
     for stage in escalation where process.groupIsAlive() {
       try? process.signalGroup(stage.signal)
       if await waitForGroupExit(process, timeoutNanoseconds: stage.waitNanoseconds) {
-        return
+        return true
       }
     }
     _ = try? process.poll()
+    return !process.groupIsAlive()
   }
 
   private func waitForGroupExit(
-    _ process: ProcessGroupProcess,
+    _ process: any ProcessGroupControlling,
     timeoutNanoseconds: UInt64
   ) async -> Bool {
     let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
@@ -524,6 +542,7 @@ struct InterruptedProcessOutput: Sendable {
   let stderr: String
   let retainedLogs: Set<RunLogStream>
   var logRetentionFailures: Set<RunLogStream> = []
+  var processGroupStillRunning = false
 }
 
 enum ProcessRunnerError: LocalizedError, Equatable {

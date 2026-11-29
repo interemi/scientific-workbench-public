@@ -3461,12 +3461,17 @@ final class WorkbenchStore: ObservableObject {
         do {
           guard let (result, records, deferCapture) = try outcome.get() else { return }
           if let source = result.recoverySource {
-            try self.requireHistoryRecoveryWriteApproval(at: url)
-            let archiveURL = try await Task.detached(priority: .userInitiated) {
-              try JobHistoryStore().rewriteRecovered(result, source: source, at: url)
-            }.value
+            let rewrite: Result<URL, Error>
+            do {
+              try self.requireHistoryRecoveryWriteApproval(at: url)
+              rewrite = await Task.detached(priority: .userInitiated) {
+                Result { try JobHistoryStore().rewriteRecovered(result, source: source, at: url) }
+              }.value
+            } catch {
+              rewrite = .failure(error)
+            }
             guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
-            self.recordJobHistoryRecovery(result, archiveURL: archiveURL)
+            self.reportJobHistoryRewrite(rewrite, result: result)
           }
           self.installRestoredJobHistory(records, deferCapture: deferCapture)
           self.reportUnavailableHistorySegments(result, at: url)
@@ -3481,9 +3486,11 @@ final class WorkbenchStore: ObservableObject {
     do {
       guard let result = try jobHistoryStore.loadRecovering(from: url) else { return }
       if let source = result.recoverySource {
-        try requireHistoryRecoveryWriteApproval(at: url)
-        let archiveURL = try jobHistoryStore.rewriteRecovered(result, source: source, at: url)
-        recordJobHistoryRecovery(result, archiveURL: archiveURL)
+        let rewrite = Result {
+          try requireHistoryRecoveryWriteApproval(at: url)
+          return try jobHistoryStore.rewriteRecovered(result, source: source, at: url)
+        }
+        reportJobHistoryRewrite(rewrite, result: result)
       }
       let records = Self.hydratedJobHistory(result.jobs, secrets: secrets)
       installRestoredJobHistory(records)
@@ -3491,6 +3498,16 @@ final class WorkbenchStore: ObservableObject {
       recordRestoredHistoryChanges(from: result.jobs, to: records, at: url)
     } catch {
       handleJobHistoryLoadError(error, at: url)
+    }
+  }
+
+  private func reportJobHistoryRewrite(_ rewrite: Result<URL, Error>, result: JobHistoryLoadResult) {
+    switch rewrite {
+    case .success(let archiveURL):
+      jobHistorySaveError = nil
+      recordJobHistoryRecovery(result, archiveURL: archiveURL)
+    case .failure(let error):
+      jobHistorySaveError = "Could not save recovered job history. The readable jobs are available. \(redactSecrets(error.localizedDescription))"
     }
   }
 

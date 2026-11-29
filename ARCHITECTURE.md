@@ -468,14 +468,18 @@ Rules:
     The migration archives the exact original schema 1 or 2 index before writing schema 3.
     Unavailable segments stay referenced while readable records load. Successful writes
     remove generated segments that neither the live index nor a recovery index references.
+    For an unreadable recovery index, a local snapshot protects segment files present
+    before the next write. Later unreferenced segments can be reclaimed.
     Named acceptance sessions keep history and workflow state in their own Application Support directory.
 15. `WorkbenchStore` records per-step workflow execution state so a user can edit or disable a failed step and run the remaining steps from the last successful checkpoint.
 16. `WorkbenchStore` persists the schema-3 active plan and workflow checkpoints under `<output root>/.scientificworkbench/agent_state.json`.
 17. UI shows jobs/results, per-step plan status, `Run Remaining`, and the latest workflow summary from Chat.
 18. Headless automation can write structured launch transcripts including the planned workflow, raw step arguments, estimate, messages, and jobs.
 
-Acceptance sessions derive their preferences domain and state directory from
-the exact spelling of the name. To recover an older session, close the old
+Acceptance sessions use a versioned preferences domain and state directory
+derived from the exact spelling of the name. Older directories and preferences
+stay separate because their names alone cannot establish session ownership.
+To recover an older session, close the old
 app and review a copy of the state directory containing `jobs.json`,
 `agent_state.json`, or both, with any sibling `job-records/`. Start a new
 named session using the usual launch flags and

@@ -37,7 +37,7 @@ extension ScientificWorkbenchTests {
     let destination = root.appendingPathComponent("portable.zip")
     let share = try #require(job.artifacts.first { $0.relativePath == "publish.csv" })
     let privateOutput = try #require(job.artifacts.first { $0.relativePath == "private.csv" })
-    #expect(packages.fixtureCandidates(for: job).map(\.input) == [1])
+    #expect(packages.exportAvailability(for: job).fixtures.map(\.input) == [1])
     let exported = try packages.export(job: job, selection: .init(outputIDs: [share.id], fixtureIDs: [1]),
                                        to: destination, secrets: ["synthetic-secret-credential"])
     let archive = try Data(contentsOf: destination)
@@ -163,13 +163,14 @@ extension ScientificWorkbenchTests {
     job.artifacts.append(provenance)
     let artifact = try #require(job.artifacts.first { $0.relativePath == "tables/duckdb_preview.csv" })
     let packages = PortableRunPackageService()
-    #expect(packages.outputAvailability(for: job).candidates.map(\.id) == [artifact.id])
+    #expect(packages.exportAvailability(for: job).candidates.map(\.id) == [artifact.id])
 
     var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: provenance.url)) as? [String: Any])
     let records = try #require(object["outputs"] as? [[String: Any]])
     object["outputs"] = records.map { $0.filter { $0.key != "relativePathSHA256" } }
     try JSONSerialization.data(withJSONObject: object).write(to: provenance.url, options: .atomic)
-    let legacyChoice = packages.outputAvailability(for: job)
+    let legacyChoice = packages.exportAvailability(for: job)
+    #expect(legacyChoice.canExportEvidence)
     #expect(legacyChoice.candidates.isEmpty && legacyChoice.unavailableCount == 1)
     #expect(throws: RunEvidenceUnavailable.missingProvenance) {
       try packages.export(job: job, selection: .init(outputIDs: [artifact.id]),
@@ -178,6 +179,29 @@ extension ScientificWorkbenchTests {
     let metadata = try packages.export(job: job, selection: .init(),
       to: root.appendingPathComponent("evidence-only.zip"), secrets: [])
     #expect(!metadata.includesSelectedData)
+  }
+
+  @Test
+  func evidenceOnlyExportRequiresReadableRunProvenance() throws {
+    let root = try makeScenarioFixture(name: "portable-run-no-provenance", files: ["run/preview.csv": "x\n1\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let run = root.appendingPathComponent("run")
+    let index = run.appendingPathComponent(JobRunProvenance.filename)
+    var job = JobRecord(capability: sampleCapability(), runDirectory: run.path)
+    job.status = .succeeded
+    job.artifacts = ArtifactDiscovery().discover(in: run.path)
+    let packages = PortableRunPackageService()
+    let destination = root.appendingPathComponent("evidence.zip")
+    for unreadable in [false, true] {
+      if unreadable { try Data("unfinished JSON".utf8).write(to: index, options: .withoutOverwriting) }
+      let availability = packages.exportAvailability(for: job)
+      #expect(!availability.canExportEvidence)
+      #expect(availability.candidates.isEmpty && availability.fixtures.isEmpty)
+      #expect(throws: PortableRunPackageService.Unavailable.provenance) {
+        try packages.export(job: job, selection: .init(), to: destination, secrets: [])
+      }
+      #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
   }
 
   @Test

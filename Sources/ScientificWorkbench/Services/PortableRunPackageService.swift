@@ -120,13 +120,22 @@ struct PortableRunPackageService {
     "numbers-parser": "numbers_parser", "jupyter_client": "jupyter_client",
   ]
 
-  func outputAvailability(for job: JobRecord) -> (candidates: [Artifact], unavailableCount: Int) {
-    let eligible = eligibleOutputs(for: job)
-    guard !eligible.isEmpty, let provenance = RunOutputEvidence.provenance(for: job) else {
-      return ([], eligible.count)
+  struct ExportAvailability: Sendable {
+    let canExportEvidence: Bool
+    let candidates: [Artifact]
+    let unavailableCount: Int
+    let fixtures: [Fixture]
+  }
+
+  func exportAvailability(for job: JobRecord) -> ExportAvailability {
+    guard let provenance = exportProvenance(for: job) else {
+      return ExportAvailability(canExportEvidence: false, candidates: [], unavailableCount: 0, fixtures: [])
     }
+    let eligible = eligibleOutputs(for: job)
     let candidates = eligible.filter { (try? RunOutputEvidence(artifact: $0, job: job, provenance: provenance)) != nil }
-    return (candidates, eligible.count - candidates.count)
+    return ExportAvailability(canExportEvidence: true, candidates: candidates,
+                              unavailableCount: eligible.count - candidates.count,
+                              fixtures: fixtures(in: provenance.inputs))
   }
 
   private func eligibleOutputs(for job: JobRecord) -> [Artifact] {
@@ -141,9 +150,10 @@ struct PortableRunPackageService {
     }
   }
 
-  func fixtureCandidates(for job: JobRecord) -> [Fixture] {
-    guard let record = RunOutputEvidence.provenance(for: job) else { return [] }
-    return fixtures(in: record.inputs)
+  private func exportProvenance(for job: JobRecord) -> JobRunProvenance? {
+    guard job.status == .succeeded, let record = RunOutputEvidence.provenance(for: job),
+          record.status == .succeeded else { return nil }
+    return record
   }
 
   func export(job: JobRecord, selection: Selection, to destination: URL, secrets: [String]) throws -> Review {
@@ -173,8 +183,7 @@ struct PortableRunPackageService {
   }
 
   private func assemble(job: JobRecord, selection: Selection, secrets: [String]) throws -> [String: Data] {
-    guard job.status == .succeeded, let record = RunOutputEvidence.provenance(for: job),
-          record.status == .succeeded else { throw Unavailable.provenance }
+    guard let record = exportProvenance(for: job) else { throw Unavailable.provenance }
     let candidates = eligibleOutputs(for: job).filter { selection.outputIDs.contains($0.id) }
     let matchedFixtures = fixtures(in: record.inputs).filter { selection.fixtureIDs.contains($0.input) }
     guard candidates.count == selection.outputIDs.count, matchedFixtures.count == selection.fixtureIDs.count,
