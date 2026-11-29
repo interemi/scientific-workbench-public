@@ -2,6 +2,8 @@ import CryptoKit
 import Foundation
 
 enum LaunchSessionStoreFactory {
+  private static let namespace = "schema.v2"
+
   struct InvalidSession: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -9,6 +11,15 @@ enum LaunchSessionStoreFactory {
 
   static func sessionIdentifier(for name: String) -> String {
     SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+
+  static func preferencesSuite(for name: String) -> String {
+    "com.interemi.scientific-workbench.acceptance.\(namespace).\(sessionIdentifier(for: name))"
+  }
+
+  static func sessionDirectory(for name: String, under root: URL) -> URL {
+    root.appendingPathComponent(namespace, isDirectory: true)
+      .appendingPathComponent(sessionIdentifier(for: name), isDirectory: true)
   }
 
   @MainActor
@@ -30,12 +41,11 @@ enum LaunchSessionStoreFactory {
         throw InvalidSession(message: "Persistent isolated sessions require absolute output, skill, and Python paths.")
       }
 
-      let identifier = sessionIdentifier(for: name)
-      let suiteName = "com.interemi.scientific-workbench.acceptance.\(identifier)"
+      let suiteName = preferencesSuite(for: name)
       guard let defaults = UserDefaults(suiteName: suiteName) else {
         throw InvalidSession(message: "Could not create isolated Scientific Workbench preferences.")
       }
-      let session = acceptanceRoot.appendingPathComponent(identifier, isDirectory: true)
+      let session = sessionDirectory(for: name, under: acceptanceRoot)
       let state = session.appendingPathComponent("state", isDirectory: true)
       if let legacy = options.legacySessionStateDirectory {
         try importLegacySessionState(legacy, to: state)
@@ -62,12 +72,13 @@ enum LaunchSessionStoreFactory {
       if !FileManager.default.fileExists(atPath: state.path) {
         let oldState = URL(fileURLWithPath: outputRoot).appendingPathComponent(".scientificworkbench")
         let previousSessionState = acceptanceRoot.appendingPathComponent("\(name)/state")
-        if [oldState, previousSessionState].contains(where: { directory in
+        let intermediateState = acceptanceRoot.appendingPathComponent("\(sessionIdentifier(for: name))/state")
+        if [oldState, previousSessionState, intermediateState].contains(where: { directory in
           ["jobs.json", "agent_state.json"].contains {
             FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
           }
         }) {
-          store.persistenceRecoveryNotice = "An older state directory is available. To recover a known session, launch with --agent-import-legacy-session-state and a reviewed copy of that directory."
+          store.persistenceRecoveryNotice = "Older state is available and may belong to another session. To recover a known session, use --agent-import-legacy-session-state with a reviewed copy of its state directory."
         }
       }
       return store

@@ -106,6 +106,93 @@ extension ScientificWorkbenchTests {
   }
 
   @Test
+  @MainActor
+  func healthyHistoryRemainsVisibleWhenRecoveryCannotWrite() async throws {
+    let root = try makeScenarioFixture(name: "readable-unwritable-recovery", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let output = root.appendingPathComponent("Downloads")
+    let state = output.appendingPathComponent(".scientificworkbench")
+    let index = state.appendingPathComponent("jobs.json")
+    let segments = state.appendingPathComponent("job-records")
+    let history = JobHistoryStore(inlineByteLimit: 250)
+    var completed = JobRecord(capability: sampleCapability(), runDirectory: output.appendingPathComponent("complete").path)
+    completed.status = .succeeded
+    let waiting = JobRecord(capability: sampleCapability(), runDirectory: output.appendingPathComponent("waiting").path)
+    let missing = JobRecord(capability: sampleCapability(), runDirectory: output.appendingPathComponent("missing").path)
+    try history.persist(jobs: [completed, waiting, missing], to: index)
+    let files = try FileManager.default.contentsOfDirectory(at: segments, includingPropertiesForKeys: nil)
+    let absent = try #require(files.first { $0.lastPathComponent.hasPrefix(missing.id.uuidString) })
+    try FileManager.default.moveItem(at: absent, to: root.appendingPathComponent("held-segment"))
+    let original = try Data(contentsOf: index)
+    var latest: WorkbenchStore?
+    for deferred in [false, true] {
+      let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Rewrite-\(UUID())"))
+      defaults.set(output.path, forKey: "outputRootPath")
+      let store = WorkbenchStore(loadSecrets: false, defaults: defaults, deferJobHistoryHydration: deferred,
+                                 filesystemSafetyPolicy: FilesystemSafetyPolicy(homeDirectory: root))
+      await store.waitForJobHistoryRestore()
+      #expect(Set(store.jobs.map(\.id)) == [completed.id, waiting.id])
+      #expect(store.jobs.first { $0.id == waiting.id }?.status == .cancelled)
+      #expect(store.unavailableJobHistoryNotice?.contains("1 unavailable") == true)
+      #expect(store.jobHistorySaveError?.contains("Could not save recovered job history") == true)
+      #expect(try Data(contentsOf: index) == original)
+      latest = store
+    }
+    let store = try #require(latest)
+    store.outputRootRiskApproved = true
+    store.reloadJobHistory()
+    await store.waitForJobHistoryRestore()
+    #expect(store.jobHistorySaveError == nil)
+    #expect(store.unavailableJobHistoryNotice?.contains("1 unavailable") == true)
+    #expect(try Data(contentsOf: index) != original)
+    let archived = try #require(store.lastPersistenceRecoveryArchivePath)
+    #expect(try Data(contentsOf: URL(fileURLWithPath: archived)) == original)
+  }
+
+  @Test
+  @MainActor
+  func corruptHistoryBackupProtectsOldSegmentsWithoutBlockingLaterCleanup() throws {
+    let root = try makeScenarioFixture(name: "corrupt-history-retention", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let state = root.appendingPathComponent(".scientificworkbench")
+    let index = state.appendingPathComponent("jobs.json")
+    let segments = state.appendingPathComponent("job-records")
+    let history = JobHistoryStore(inlineByteLimit: 250)
+    var first = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("first").path)
+    first.status = .succeeded
+    try history.persist(jobs: [first], to: index)
+    func segmentNames() throws -> Set<String> {
+      try Set(FileManager.default.contentsOfDirectory(atPath: segments.path))
+    }
+    let beforeCorruption = try segmentNames()
+    let broken = Data("{incomplete index".utf8)
+    try broken.write(to: index, options: .atomic)
+    let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Corrupt-\(UUID())"))
+    defaults.set(root.path, forKey: "outputRootPath")
+    let store = WorkbenchStore(loadSecrets: false, defaults: defaults)
+    let corruptArchive = try #require(store.lastPersistenceRecoveryArchivePath)
+    #expect(try Data(contentsOf: URL(fileURLWithPath: corruptArchive)) == broken)
+    #expect(try segmentNames() == beforeCorruption)
+
+    var later = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("next").path)
+    later.status = .succeeded
+    try history.upsert(later, at: index)
+    let referencedByValidArchive = try segmentNames().subtracting(beforeCorruption)
+    _ = try PersistenceRecoveryArchive().preserveOriginal(at: index, reason: "check")
+    later.stdout = "Version two"
+    try history.upsert(later, at: index)
+    let unreferencedNext = try segmentNames().subtracting(beforeCorruption.union(referencedByValidArchive))
+    later.stdout = "Version three"
+    try history.upsert(later, at: index)
+    let after = try segmentNames()
+    #expect(beforeCorruption.isSubset(of: after))
+    #expect(referencedByValidArchive.isSubset(of: after))
+    #expect(unreferencedNext.isDisjoint(with: after))
+    #expect(try history.load(from: index)?.first?.stdout == later.stdout)
+    #expect(try Data(contentsOf: URL(fileURLWithPath: corruptArchive)) == broken)
+  }
+
+  @Test
   func clearingHistoryPrunesGeneratedSegmentsButKeepsRecoverySnapshots() throws {
     let root = try makeScenarioFixture(name: "history-prune", files: [:])
     defer { try? FileManager.default.removeItem(at: root) }
@@ -132,6 +219,39 @@ extension ScientificWorkbenchTests {
     #expect(try Set(FileManager.default.contentsOfDirectory(atPath: segments.path)) == [first.lastPathComponent, note.lastPathComponent])
     #expect(try Data(contentsOf: first) == retainedBytes)
     #expect(try Data(contentsOf: archive) == archivedIndex)
+  }
+
+  @Test
+  func cancellationFinishesWithPartialLogsWhenEscalationCannotStopTheGroup() async throws {
+    let root = try makeScenarioFixture(name: "cancellation-escalation-exhausted", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let launched = root.appendingPathComponent("launch")
+    let exited = root.appendingPathComponent("exit")
+    let clock = ReviewDeadlineClock()
+    let runner = ProcessRunner(defaultTimeoutSeconds: 1, deadlineClock: { clock.now() },
+      makeGroup: { _, _, _, stdout, _ in
+        try stdout.write(contentsOf: Data("partial output\n".utf8))
+        try Data().write(to: launched, options: .withoutOverwriting)
+        return UnstoppableReviewGroup()
+      })
+    let run = Task {
+      try await runner.run(ProcessCommand(executable: "/unused", arguments: [], workingDirectory: root.path),
+        retainingLogs: RunLogArchive(runDirectory: root.path, secrets: []),
+        onProcessExit: { try? Data().write(to: exited, options: .withoutOverwriting) })
+    }
+    defer { run.cancel() }
+    try await waitForReviewMarker(launched)
+    await runner.cancelAll()
+    clock.expire()
+    try await waitForReviewMarker(exited)
+    let result = try await run.value
+    #expect(result.wasCancelled && result.processGroupStillRunning)
+    #expect(result.stdout == "partial output\n")
+    #expect(result.retainedLogs.contains(.stdout))
+    let job = await JobRunBundleService().finalize(JobRecord(capability: sampleCapability(), runDirectory: root.path),
+                                                  completion: .finished(result), secrets: [])
+    #expect(job.status == .cancelled)
+    #expect(job.message?.contains("still running") == true)
   }
 
   @Test
@@ -271,4 +391,11 @@ private actor ReviewInterruptedOutput {
 
   func record(_ value: InterruptedProcessOutput) { output = value }
   func snapshot() -> InterruptedProcessOutput? { output }
+}
+
+private final class UnstoppableReviewGroup: ProcessGroupControlling {
+  let terminationStatus: Int32? = nil
+  func poll() throws -> Bool { true }
+  func groupIsAlive() -> Bool { true }
+  func signalGroup(_ signal: Int32) throws { throw CocoaError(.fileWriteNoPermission) }
 }

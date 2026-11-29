@@ -117,6 +117,7 @@ struct JobHistoryStore {
       ) {
         var updated = index
         guard insertIfMissing || updated.segments[job.id] != nil else { return }
+        let protected = archiveSegmentProtection(at: url)
         for change in restored where change.updated.id != job.id {
           let id = change.updated.id
           if let digest = updated.segments[id],
@@ -126,7 +127,7 @@ struct JobHistoryStore {
         }
         if updated.segments[job.id] == nil { updated.order.insert(job.id, at: 0) }
         updated.segments[job.id] = try writeSegment(Self.deduplicatedIdentifiers(in: job).job, for: url)
-        try writeIndex(updated, at: url)
+        try writeIndex(updated, at: url, protecting: protected)
         return
       }
       let loaded = try loadUnlocked(from: url, normalizingInterrupted: false)
@@ -158,10 +159,11 @@ struct JobHistoryStore {
       let archiveURL = try preserveOriginal(at: url, source: source, reason: reason)
       let document = try PersistenceFileAccess.jsonObject(from: source, kind: "job history")
       if var index = try segmentedIndex(document, at: url) {
+        let protected = archiveSegmentProtection(at: url)
         for job in result.jobs {
           index.segments[job.id] = try writeSegment(job, for: url)
         }
-        try writeIndex(index, at: url)
+        try writeIndex(index, at: url, protecting: protected)
       } else {
         try write(result.jobs, to: url)
       }
@@ -182,6 +184,7 @@ struct JobHistoryStore {
   }
 
   private func write(_ jobs: [JobRecord], to url: URL) throws {
+    let protected = archiveSegmentProtection(at: url)
     let normalized = Self.uniqueJobs(jobs).map(\.job)
     let payload = JobHistoryPayload(
       version: Self.currentVersion,
@@ -191,14 +194,14 @@ struct JobHistoryStore {
     let data = try JSONEncoder.scientificWorkbench.encode(payload)
     if data.count <= inlineByteLimit {
       try data.write(to: url, options: [.atomic])
-      pruneSegments(at: url, referencedBy: nil)
+      pruneSegments(at: url, referencedBy: nil, protecting: protected)
     } else {
       var index = SegmentedIndex()
       for job in normalized {
         index.order.append(job.id)
         index.segments[job.id] = try writeSegment(job, for: url)
       }
-      try writeIndex(index, at: url)
+      try writeIndex(index, at: url, protecting: protected)
     }
   }
 
@@ -257,45 +260,92 @@ struct JobHistoryStore {
     return digest
   }
 
-  private func writeIndex(_ index: SegmentedIndex, at url: URL) throws {
+  private func writeIndex(_ index: SegmentedIndex, at url: URL, protecting protected: Set<String>?) throws {
     let data = try JSONEncoder.scientificWorkbench.encode(index)
     try PersistenceFileAccess.validateSize(data.count, at: url)
     try data.write(to: url, options: [.atomic])
-    pruneSegments(at: url, referencedBy: index)
+    pruneSegments(at: url, referencedBy: index, protecting: protected)
   }
 
-  private func pruneSegments(at url: URL, referencedBy current: SegmentedIndex?) {
-    let manager = FileManager.default
-    let parent = url.deletingLastPathComponent()
-    let directory = parent.appendingPathComponent("job-records", isDirectory: true)
-    guard let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
-          values.isSymbolicLink != true, values.isDirectory == true else { return }
+  private struct ArchiveSegmentSnapshot: Codable {
+    let archiveSHA256: String
+    let filenames: [String]
+  }
 
-    var liveFiles = Set<String>()
-    func retain(_ index: SegmentedIndex) {
-      for (id, digest) in index.segments { liveFiles.insert("\(id.uuidString)-\(digest).json") }
-    }
-    if let current { retain(current) }
-    let recovery = parent.appendingPathComponent("recovery", isDirectory: true)
-    if manager.fileExists(atPath: recovery.path) {
-      guard let archives = try? manager.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil) else { return }
-      let historyPrefix = url.deletingPathExtension().lastPathComponent + "."
-      for archive in archives where archive.pathExtension == "json" && archive.lastPathComponent.hasPrefix(historyPrefix) {
-        guard let data = try? PersistenceFileAccess.readData(from: archive),
-              let object = try? PersistenceFileAccess.jsonObject(from: data, kind: "job history archive") else { return }
-        if object["segments"] != nil {
-          guard let index = try? segmentedIndex(object, at: archive) else { return }
-          retain(index)
+  // Capture protection before any new segments are generated, while holding the history lock.
+  private func archiveSegmentProtection(at url: URL) -> Set<String>? {
+    let manager = FileManager.default
+    let recovery = url.deletingLastPathComponent().appendingPathComponent("recovery", isDirectory: true)
+    guard manager.fileExists(atPath: recovery.path) else { return [] }
+    guard let metadata = try? recovery.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+          metadata.isDirectory == true, metadata.isSymbolicLink != true,
+          let archives = try? manager.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil) else { return nil }
+    let prefix = url.deletingPathExtension().lastPathComponent + "."
+    var protected = Set<String>()
+    for archive in archives where archive.pathExtension == "json" && archive.lastPathComponent.hasPrefix(prefix) {
+      guard let data = try? PersistenceFileAccess.readData(from: archive) else { return nil }
+      if let object = try? PersistenceFileAccess.jsonObject(from: data, kind: "job history archive") {
+        if let index = try? segmentedIndex(object, at: archive) {
+          protected.formUnion(segmentNames(in: index))
+          continue
+        }
+        if object["segments"] == nil, object["jobs"] is [Any],
+           (try? PersistenceFileAccess.schemaVersion(in: object, kind: "job history archive",
+                                                     currentVersion: Self.currentVersion)) != nil {
+          continue
         }
       }
+      guard let snapshot = try? protectUnreadableArchive(archive, data: data, history: url) else { return nil }
+      protected.formUnion(snapshot)
     }
-    guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return }
+    return protected
+  }
+
+  private func protectUnreadableArchive(_ archive: URL, data: Data, history: URL) throws -> [String] {
+    let marker = archive.appendingPathExtension("segment-protection")
+    let digest = fingerprint(data)
+    if let retained = try PersistenceFileAccess.readData(from: marker),
+       let snapshot = try? JSONDecoder.scientificWorkbench.decode(ArchiveSegmentSnapshot.self, from: retained),
+       snapshot.archiveSHA256 == digest {
+      return snapshot.filenames
+    }
+    // The old index cannot tell us which existing files it references.
+    let filenames = try generatedSegments(at: history).map(\.lastPathComponent).sorted()
+    let snapshot = ArchiveSegmentSnapshot(archiveSHA256: digest, filenames: filenames)
+    try PersistenceFileAccess.validateWriteTarget(marker)
+    let payload = try JSONEncoder.scientificWorkbench.encode(snapshot)
+    try PersistenceFileAccess.validateSize(payload.count, at: marker)
+    try payload.write(to: marker, options: [.atomic])
+    return filenames
+  }
+
+  private func generatedSegments(at url: URL) throws -> [URL] {
+    let manager = FileManager.default
+    let directory = url.deletingLastPathComponent().appendingPathComponent("job-records", isDirectory: true)
+    guard manager.fileExists(atPath: directory.path) else { return [] }
+    guard let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+          values.isSymbolicLink != true, values.isDirectory == true else {
+      throw PersistenceStoreError.unsafeFileType(directory.path)
+    }
+    return try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+      .filter { file in
+        guard file.lastPathComponent.range(
+          of: #"\A[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}-[0-9a-f]{64}\.json\z"#, options: .regularExpression
+        ) != nil else { return false }
+        let metadata = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        return metadata.isRegularFile == true && metadata.isSymbolicLink != true
+      }
+  }
+
+  private func segmentNames(in index: SegmentedIndex) -> [String] {
+    index.segments.map { "\($0.key.uuidString)-\($0.value).json" }
+  }
+
+  private func pruneSegments(at url: URL, referencedBy current: SegmentedIndex?, protecting protected: Set<String>?) {
+    guard let protected, let files = try? generatedSegments(at: url) else { return }
+    let liveFiles = protected.union(current.map(segmentNames(in:)) ?? [])
     for file in files where !liveFiles.contains(file.lastPathComponent) {
-      guard file.lastPathComponent.range(
-        of: #"\A[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}-[0-9a-f]{64}\.json\z"#, options: .regularExpression
-      ) != nil, let metadata = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-        metadata.isRegularFile == true, metadata.isSymbolicLink != true else { continue }
-      try? manager.removeItem(at: file)
+      try? FileManager.default.removeItem(at: file)
     }
   }
 

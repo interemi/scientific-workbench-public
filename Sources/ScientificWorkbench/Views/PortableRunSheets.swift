@@ -6,10 +6,7 @@ struct PortableRunExportSheet: View {
   @Environment(\.dismiss) private var dismiss
   let store: WorkbenchStore
   let job: JobRecord
-  @State private var fixtures: [PortableRunPackageService.Fixture] = []
-  @State private var candidates: [Artifact] = []
-  @State private var unavailableCount = 0
-  @State private var loaded = false
+  @State private var availability: PortableRunPackageService.ExportAvailability?
   @State private var outputs: Set<UUID> = []
   @State private var includedFixtures: Set<Int> = []
   @State private var exporting = false
@@ -24,6 +21,13 @@ struct PortableRunExportSheet: View {
         .foregroundStyle(.secondary)
       ScrollView {
         VStack(alignment: .leading, spacing: 10) {
+          if availability?.canExportEvidence == false {
+            Text("This run is missing readable provenance. Rerun it to export a portable package.")
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier("jobs.portable-export.missing-provenance")
+          }
+          let candidates = availability?.candidates ?? []
+          let fixtures = availability?.fixtures ?? []
           if !candidates.isEmpty {
             Text("Output files").font(.headline)
             Text("Review the content before sharing. Selected tables and images can contain research data.")
@@ -44,11 +48,11 @@ struct PortableRunExportSheet: View {
               Toggle("Input \(fixture.input) · \(fixture.ext.uppercased())", isOn: selectedFixture(fixture.input))
             }
           }
-          if unavailableCount > 0 {
+          if (availability?.unavailableCount ?? 0) > 0 {
             Text("Output files with unverified provenance are unavailable. Rerun the job to export those files with verified evidence.")
               .foregroundStyle(.secondary)
           }
-          if loaded && candidates.isEmpty && fixtures.isEmpty {
+          if availability?.canExportEvidence == true && candidates.isEmpty && fixtures.isEmpty {
             Text("Only the run evidence is available for this package.")
               .foregroundStyle(.secondary)
           }
@@ -66,7 +70,7 @@ struct PortableRunExportSheet: View {
           .keyboardShortcut(.cancelAction)
           .disabled(exporting)
         Button("Save ZIP…", action: save)
-          .disabled(!loaded || exporting || saved)
+          .disabled(availability?.canExportEvidence != true || exporting || saved)
           .accessibilityIdentifier("jobs.portable-export.save")
       }
     }
@@ -76,13 +80,10 @@ struct PortableRunExportSheet: View {
     .task(id: job.id) {
       let original = job
       let result = await Task.detached(priority: .utility) {
-        let service = PortableRunPackageService()
-        return (service.outputAvailability(for: original), service.fixtureCandidates(for: original))
+        PortableRunPackageService().exportAvailability(for: original)
       }.value
       guard !Task.isCancelled else { return }
-      (candidates, unavailableCount) = result.0
-      fixtures = result.1
-      loaded = true
+      availability = result
     }
   }
 
@@ -99,6 +100,7 @@ struct PortableRunExportSheet: View {
   }
 
   private func save() {
+    guard availability?.canExportEvidence == true else { return }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.zip]
     panel.nameFieldStringValue = "scientific-workbench-run-\(job.id.uuidString.prefix(8).lowercased()).zip"

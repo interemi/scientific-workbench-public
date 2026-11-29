@@ -1,7 +1,14 @@
 import Darwin
 import Foundation
 
-final class ProcessGroupProcess {
+protocol ProcessGroupControlling: AnyObject {
+  var terminationStatus: Int32? { get }
+  func poll() throws -> Bool
+  func groupIsAlive() -> Bool
+  func signalGroup(_ signal: Int32) throws
+}
+
+final class ProcessGroupProcess: ProcessGroupControlling {
   let processIdentifier: pid_t
 
   private(set) var terminationStatus: Int32?

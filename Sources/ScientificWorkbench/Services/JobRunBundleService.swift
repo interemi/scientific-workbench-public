@@ -45,6 +45,7 @@ struct JobRunBundleService {
         var fallbackEnvelope: ToolEnvelope?
         let retainedLogs: Set<RunLogStream>
         let logRetentionFailures: Set<RunLogStream>
+        let processGroupStillRunning: Bool
 
         switch completion {
         case let .finished(result):
@@ -55,6 +56,7 @@ struct JobRunBundleService {
           job.finishedAt = result.finishedAt
           retainedLogs = result.retainedLogs
           logRetentionFailures = result.logRetentionFailures
+          processGroupStillRunning = result.processGroupStillRunning
         case .interrupted(let partial):
           if let partial {
             job.stdout = redact(partial.stdout)
@@ -62,6 +64,7 @@ struct JobRunBundleService {
           }
           retainedLogs = partial?.retainedLogs ?? []
           logRetentionFailures = partial?.logRetentionFailures ?? []
+          processGroupStillRunning = partial?.processGroupStillRunning ?? false
         }
 
         writeCaptureFiles(
@@ -87,6 +90,9 @@ struct JobRunBundleService {
           if job.message == nil {
             job.message = job.structuredErrors.first?.message
           }
+        }
+        if job.status == .cancelled, processGroupStillRunning {
+          job.message = "Run cancelled. The process group was still running after cancellation signals were exhausted. Verify that it has stopped before retrying."
         }
         writeNextStepsIfMissing(for: job)
         let envelope = hydrate(&job, fallbackEnvelope: fallbackEnvelope, redact: redact)
