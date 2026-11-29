@@ -9,6 +9,7 @@ struct LaunchAutomationOptions: Equatable, Sendable {
   var skillRootPath: String?
   var pythonExecutable: String?
   var persistentIsolatedSessionName: String?
+  var legacySessionStateDirectory: String?
   var codexSandboxMode: String?
   var aiProvider: AIProvider?
   var aiModel: String?
@@ -62,6 +63,8 @@ struct LaunchAutomationOptions: Equatable, Sendable {
         }
       case "--agent-persistent-isolated-session":
         options.persistentIsolatedSessionName = value(after: argument) ?? ""
+      case "--agent-import-legacy-session-state":
+        options.legacySessionStateDirectory = ((value(after: argument) ?? "") as NSString).expandingTildeInPath
       case "--agent-codex-sandbox":
         options.codexSandboxMode = value(after: argument)
       case "--agent-ai-provider":

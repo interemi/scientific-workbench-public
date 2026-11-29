@@ -361,16 +361,13 @@ values. Portable validation retains the labeled evidence for the tested commit.
 Exit: every scientific conclusion points to its artifacts, method, QA, and
 limits, with replay status stated rather than assumed.
 
-## Phase 7 — Conditional downloadable-app decision
+## Phase 7 — Downloadable-app distribution removed
 
-| ID | Work |
-| --- | --- |
-| P0.11 | If a binary is requested, separately review signing, notarization, installation, updates, and recovery on available equipment; keep other Macs unverified. |
-
-Binary distribution is deferred. Its readiness checklist is maintained
-separately from the active improvement phases. See the
-[GitHub Release plan](GITHUB_RELEASE_PLAN.md) for the source-release route and
-the separate requirements for a downloadable app.
+Phase 7 is out of the active roadmap indefinitely. The project publishes
+source and installation instructions. The
+[GitHub Release plan](GITHUB_RELEASE_PLAN.md) describes the source-release
+route and records the prerequisites for downloadable distribution if that
+work is reopened.
 
 ## Phase 8 — Demand-driven extensions
 

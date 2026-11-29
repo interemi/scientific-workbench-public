@@ -228,6 +228,13 @@ struct JobsView: View {
           .accessibilityIdentifier("jobs.history-save-error")
       }
 
+      if let notice = store.unavailableJobHistoryNotice {
+        Label(notice, systemImage: "externaldrive.badge.exclamationmark")
+          .font(.caption)
+          .textSelection(.enabled)
+          .padding(.horizontal, 16)
+      }
+
       if let notice = store.persistenceRecoveryNotice {
         VStack(alignment: .leading, spacing: 6) {
           Label("Persisted state recovered", systemImage: "externaldrive.badge.checkmark")

@@ -102,6 +102,7 @@ final class WorkbenchStore: ObservableObject {
   @Published var registryError: String?
   @Published var registryNotice: String?
   @Published var persistenceRecoveryNotice: String?
+  @Published private(set) var unavailableJobHistoryNotice: String?
   @Published var lastPersistenceRecoveryArchivePath: String?
   @Published var environmentStatus: EnvironmentStatus
   @Published var environmentDiagnosis: EnvironmentDiagnosis = .unknown
@@ -271,6 +272,7 @@ final class WorkbenchStore: ObservableObject {
   private let legacyReportProjectStagingService = LegacyReportProjectStagingService()
   private let defaults: UserDefaults
   private let credentialStore: any CloudCredentialStoring
+  private let environmentSecretsForRedaction: [String]
   private var editedCredentialProviders: Set<AIProvider> = []
   private var handledLaunchAutomation = false
   private var forceLocalPlanner = false
@@ -307,9 +309,12 @@ final class WorkbenchStore: ObservableObject {
     firstRunExampleLibraryRoot: URL? = nil,
     isolatedPersistenceDirectory: URL? = nil,
     ollamaSetupService: OllamaSetupService? = nil,
-    environmentCheckLifetime: Duration = .seconds(600)
+    environmentCheckLifetime: Duration = .seconds(600),
+    environment: [String: String] = ProcessInfo.processInfo.environment
   ) {
     self.defaults = defaults
+    environmentSecretsForRedaction = ["OPENAI_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+      .compactMap { environment[$0] }
     self.cloudAIClient = cloudAIClient
     let supportRunner = ProcessRunner()
     self.supportRunner = supportRunner
@@ -343,11 +348,11 @@ final class WorkbenchStore: ObservableObject {
     let keychainAPIKey = loadSecrets && storedAIProvider == .openAI ? credentialStore.readKey(for: .openAI) : ""
     let keychainGrokKey = loadSecrets && storedAIProvider == .grok ? credentialStore.readKey(for: .grok) : ""
     let keychainGeminiKey = loadSecrets && storedAIProvider == .gemini ? credentialStore.readKey(for: .gemini) : ""
-    let environmentAPIKey = loadSecrets ? (ProcessInfo.processInfo.environment["OPENAI_API_KEY"] ?? "") : ""
-    let environmentGrokKey = loadSecrets ? (ProcessInfo.processInfo.environment["XAI_API_KEY"] ?? "") : ""
+    let environmentAPIKey = loadSecrets ? (environment["OPENAI_API_KEY"] ?? "") : ""
+    let environmentGrokKey = loadSecrets ? (environment["XAI_API_KEY"] ?? "") : ""
     let environmentGeminiKey = loadSecrets
-      ? (ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
-        ?? ProcessInfo.processInfo.environment["GOOGLE_API_KEY"]
+      ? (environment["GEMINI_API_KEY"]
+        ?? environment["GOOGLE_API_KEY"]
         ?? "")
       : ""
     skillRootPath = skillRoot
@@ -1651,6 +1656,7 @@ final class WorkbenchStore: ObservableObject {
     let url = jobHistoryURL
     if await persistJobHistory(), jobHistoryURL == url {
       installRestoredJobHistory([])
+      unavailableJobHistoryNotice = nil
     }
   }
 
@@ -2373,15 +2379,25 @@ final class WorkbenchStore: ObservableObject {
   }
 
   func canPrepareMixedDataFollowUp(for job: JobRecord) -> Bool {
-    job.capabilityID == "document_intake_workbench" && job.status == .succeeded
-      && capabilities.contains(where: { $0.id == "cross_domain_data_workbench" })
-      && effectiveMixedDataFolder(in: job) != nil
+    guard let folder = mixedDataFollowUpFolder(for: job) else { return false }
+    return (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+  }
+
+  func mixedDataFollowUpFolder(for job: JobRecord) -> URL? {
+    guard job.capabilityID == "document_intake_workbench", job.status == .succeeded,
+          capabilities.contains(where: { $0.id == "cross_domain_data_workbench" }),
+          let folder = effectiveMixedDataFolder(in: job),
+          (try? folder.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true else { return nil }
+    return folder
   }
 
   func prepareMixedDataFollowUp(for job: JobRecord) {
-    guard canPrepareMixedDataFollowUp(for: job), !hasActiveJob,
-          let folder = effectiveMixedDataFolder(in: job) else { return }
-    inputPaths = [folder]
+    guard !hasActiveJob, let folder = mixedDataFollowUpFolder(for: job) else { return }
+    guard canPrepareMixedDataFollowUp(for: job) else {
+      agentStatusMessage = "Reconnect or restore the original input folder before preparing the follow-up."
+      return
+    }
+    inputPaths = [folder.path]
     setCapabilityArgumentDraft("", for: "cross_domain_data_workbench")
     searchText = "cross_domain_data_workbench"
     openOptionalCapability("cross_domain_data_workbench")
@@ -2418,7 +2434,7 @@ final class WorkbenchStore: ObservableObject {
     let related = jobs.filter {
       $0.id != job.id
         && relatedCapabilities.contains($0.capabilityID)
-        && effectiveMixedDataFolder(in: $0).map(FilesystemPath.canonicalURL) == FilesystemPath.canonicalURL(folder)
+        && effectiveMixedDataFolder(in: $0) == folder
     }
     if let partner = related.first(where: { $0.capabilityID != job.capabilityID && $0.status == .succeeded }) {
       return [partner] + related.filter { $0.id != partner.id }
@@ -2426,12 +2442,11 @@ final class WorkbenchStore: ObservableObject {
     return related
   }
 
-  private func effectiveMixedDataFolder(in job: JobRecord) -> String? {
+  private func effectiveMixedDataFolder(in job: JobRecord) -> URL? {
     guard job.requestInputPaths.count == 1, let attachment = job.requestInputPaths.first,
           let raw = try? ShellWords.split(job.requestRawArguments) else { return nil }
     let parent = FilesystemPath.canonicalURL(attachment)
-    guard (try? parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
-    if raw.isEmpty { return attachment }
+    if raw.isEmpty { return parent }
 
     let valueOptions: Set<String> = job.capabilityID == "document_intake_workbench"
       ? ["--max-files", "--output-dir", "--summary-json", "--manifest-json"]
@@ -2453,9 +2468,7 @@ final class WorkbenchStore: ObservableObject {
     }
     guard inputs.count == 1, let input = inputs.first, input.hasPrefix("/") || input.hasPrefix("~/") else { return nil }
     let folder = FilesystemPath.canonicalURL(input)
-    guard filesystemURL(parent, contains: folder),
-          (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
-    return folder.path
+    return filesystemURL(parent, contains: folder) ? folder : nil
   }
 
   func chooseInputFiles() {
@@ -3456,6 +3469,7 @@ final class WorkbenchStore: ObservableObject {
             self.recordJobHistoryRecovery(result, archiveURL: archiveURL)
           }
           self.installRestoredJobHistory(records, deferCapture: deferCapture)
+          self.reportUnavailableHistorySegments(result, at: url)
           if !deferCapture { self.recordRestoredHistoryChanges(from: result.jobs, to: records, at: url) }
         } catch {
           guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
@@ -3473,6 +3487,7 @@ final class WorkbenchStore: ObservableObject {
       }
       let records = Self.hydratedJobHistory(result.jobs, secrets: secrets)
       installRestoredJobHistory(records)
+      reportUnavailableHistorySegments(result, at: url)
       recordRestoredHistoryChanges(from: result.jobs, to: records, at: url)
     } catch {
       handleJobHistoryLoadError(error, at: url)
@@ -3485,6 +3500,13 @@ final class WorkbenchStore: ObservableObject {
     } else {
       registryError = "Could not load job history: \(error.localizedDescription)"
     }
+  }
+
+  private func reportUnavailableHistorySegments(_ result: JobHistoryLoadResult, at url: URL) {
+    let count = result.diagnostics.unavailableSegmentCount
+    unavailableJobHistoryNotice = count > 0
+      ? "Job history loaded \(result.jobs.count) records. \(count) unavailable segment(s) were kept in the index at \(url.path). Restore the segment files and reload Job History."
+      : nil
   }
 
   func waitForJobHistoryRestore() async {
@@ -4294,7 +4316,7 @@ final class WorkbenchStore: ObservableObject {
   }
 
   private var configuredSecrets: [String] {
-    [
+    environmentSecretsForRedaction + [
       openAIAPIKey,
       grokAPIKey,
       geminiAPIKey

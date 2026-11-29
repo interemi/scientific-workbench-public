@@ -47,6 +47,7 @@ struct PersistenceLoadDiagnostics: Equatable, Sendable {
   var discardedItemCount: Int
   var duplicateIdentifierCount: Int
   var normalizedInterruptedCount: Int
+  var unavailableSegmentCount = 0
   var messages: [String]
 
   var requiresRewrite: Bool {
@@ -72,6 +73,9 @@ struct PersistenceLoadDiagnostics: Equatable, Sendable {
     }
     if normalizedInterruptedCount > 0 {
       parts.append("marked \(normalizedInterruptedCount) interrupted record(s) as cancelled")
+    }
+    if unavailableSegmentCount > 0 {
+      parts.append("retained references to \(unavailableSegmentCount) unavailable segment(s)")
     }
     return parts.isEmpty ? "no recovery changes" : parts.joined(separator: ", ")
   }

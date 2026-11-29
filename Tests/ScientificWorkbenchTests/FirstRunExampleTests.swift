@@ -298,7 +298,7 @@ extension ScientificWorkbenchTests {
 
     #expect(store.canPrepareMixedDataFollowUp(for: intakeJob))
     store.prepareMixedDataFollowUp(for: intakeJob)
-    #expect(store.inputPaths == prepared.inputPaths)
+    #expect(store.inputPaths.map(FilesystemPath.canonicalURL) == prepared.inputPaths.map(FilesystemPath.canonicalURL))
     #expect(store.selectedCapabilityID == tableCapability.id)
     #expect(store.searchText == tableCapability.id)
     #expect(store.selectedSection == .capabilities)
@@ -319,6 +319,13 @@ extension ScientificWorkbenchTests {
     store.prepareMixedDataFollowUp(for: intakeJob)
     #expect(store.inputPaths.map(FilesystemPath.canonicalURL) == [FilesystemPath.canonicalURL(night.path)])
     #expect(store.relatedFirstRunJobs(to: tableJob).prefix(3).first?.id == intakeJob.id)
+    try FileManager.default.moveItem(at: night, to: night.deletingLastPathComponent().appendingPathComponent("offline"))
+    #expect(store.relatedFirstRunJobs(to: tableJob).prefix(3).first?.id == intakeJob.id)
+    #expect(!store.canPrepareMixedDataFollowUp(for: intakeJob))
+    let previousInput = store.inputPaths
+    store.prepareMixedDataFollowUp(for: intakeJob)
+    #expect(store.inputPaths == previousInput)
+    #expect(store.agentStatusMessage.contains("Reconnect or restore"))
     intakeJob.requestRawArguments += " \(ShellWords.quote(prepared.inputPaths[0]))"
     #expect(!store.canPrepareMixedDataFollowUp(for: intakeJob))
 

@@ -466,15 +466,28 @@ Rules:
     Once a history exceeds 8 MiB, that file indexes per-job records in `job-records/`.
     Jobs and logs are retained independently, and individual job updates replace the index atomically.
     The migration archives the exact original schema 1 or 2 index before writing schema 3.
+    Unavailable segments stay referenced while readable records load. Successful writes
+    remove generated segments that neither the live index nor a recovery index references.
     Named acceptance sessions keep history and workflow state in their own Application Support directory.
 15. `WorkbenchStore` records per-step workflow execution state so a user can edit or disable a failed step and run the remaining steps from the last successful checkpoint.
-16. `WorkbenchStore` persists the schema-2 active plan and workflow checkpoints under `<output root>/.scientificworkbench/agent_state.json`.
+16. `WorkbenchStore` persists the schema-3 active plan and workflow checkpoints under `<output root>/.scientificworkbench/agent_state.json`.
 17. UI shows jobs/results, per-step plan status, `Run Remaining`, and the latest workflow summary from Chat.
 18. Headless automation can write structured launch transcripts including the planned workflow, raw step arguments, estimate, messages, and jobs.
 
+Acceptance sessions derive their preferences domain and state directory from
+the exact spelling of the name. To recover an older session, close the old
+app and review a copy of the state directory containing `jobs.json`,
+`agent_state.json`, or both, with any sibling `job-records/`. Start a new
+named session using the usual launch flags and
+`--agent-import-legacy-session-state /absolute/path/to/the/copy`.
+Import requires a session with no existing state and leaves the source copy
+intact. Only import state you can attribute to the named session. Isolated
+launches use environment credentials only for redaction. They do not load
+Keychain credentials or authenticate with environment credentials.
+
 `New Workflow` archives a nonempty draft before clearing its session context.
 These append-only `WorkflowDraftCheckpoint` JSON files use a separate version-1
-format under `<output root>/Workflow Drafts/`; they do not change the schema-2
+format under `<output root>/Workflow Drafts/`; they do not change the
 job history or active agent state. They retain redacted prompt, conversation,
 input references, plan, step/job links, summary path, and argument drafts. They
 contain no credential fields. A failed archive leaves the draft in place.

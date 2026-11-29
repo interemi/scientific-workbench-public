@@ -4,6 +4,20 @@ import Testing
 
 extension ScientificWorkbenchTests {
   @Test
+  @MainActor
+  func isolatedEnvironmentCredentialsAreRedactedWithoutAuthenticating() throws {
+    let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Redaction-\(UUID())"))
+    let names = ["OPENAI_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+    let environment = Dictionary(uniqueKeysWithValues: names.map { ($0, UUID().uuidString) })
+    let store = WorkbenchStore(loadSecrets: false, defaults: defaults, loadPersistedState: false,
+      credentialStore: SessionCloudCredentialStore(), environment: environment)
+    #expect(store.openAIAPIKey.isEmpty && store.grokAPIKey.isEmpty && store.geminiAPIKey.isEmpty)
+    for value in environment.values {
+      #expect(store.redactedPreviewText("Test \(value)") == "Test [REDACTED]")
+    }
+  }
+
+  @Test
   func jobHistoryArchivesLegacyBytesAndUpdatesLargeHistoriesAtomically() throws {
     let root = try makeScenarioFixture(name: "segmented-job-history", files: [:])
     defer { try? FileManager.default.removeItem(at: root) }
@@ -48,6 +62,79 @@ extension ScientificWorkbenchTests {
   }
 
   @Test
+  @MainActor
+  func damagedHistoryLoadsHealthyJobsAndKeepsReferencesAcrossSaveAndRecovery() async throws {
+    let root = try makeScenarioFixture(name: "partial-segmented-history", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let state = root.appendingPathComponent(".scientificworkbench")
+    let index = state.appendingPathComponent("jobs.json")
+    let segments = state.appendingPathComponent("job-records")
+    let history = JobHistoryStore(inlineByteLimit: 250)
+    func makeJob(_ name: String, status: JobStatus) -> JobRecord {
+      var job = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent(name).path)
+      job.status = status
+      return job
+    }
+    let damaged = makeJob("damaged", status: .succeeded)
+    let healthy = makeJob("healthy", status: .succeeded)
+    let interrupted = makeJob("interrupted", status: .running)
+    try history.persist(jobs: [damaged, healthy, interrupted], to: index)
+    let files = try FileManager.default.contentsOfDirectory(at: segments, includingPropertiesForKeys: nil)
+    let damagedFile = try #require(files.first { $0.lastPathComponent.hasPrefix(damaged.id.uuidString) })
+    let originalSegment = try Data(contentsOf: damagedFile)
+    try Data("unreadable".utf8).write(to: damagedFile, options: .atomic)
+    let partial = try #require(try history.loadRecovering(from: index))
+    #expect(partial.diagnostics.unavailableSegmentCount == 1)
+    #expect(Set(partial.jobs.map(\.id)) == Set([healthy.id, interrupted.id]))
+    let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Followup-\(UUID())"))
+    defaults.set(root.path, forKey: "outputRootPath")
+    let store = WorkbenchStore(loadSecrets: false, defaults: defaults, deferJobHistoryHydration: true)
+    await store.waitForJobHistoryRestore()
+    #expect(store.unavailableJobHistoryNotice?.contains("1 unavailable") == true)
+    #expect(store.jobs.first { $0.id == interrupted.id }?.status == .cancelled)
+    let new = makeJob("new", status: .succeeded)
+    try history.upsert(new, at: index)
+    let again = try #require(try history.loadRecovering(from: index))
+    #expect(again.diagnostics.unavailableSegmentCount == 1)
+    #expect(Set(again.jobs.map(\.id)) == Set([new.id, healthy.id, interrupted.id]))
+    #expect(try Data(contentsOf: damagedFile) == Data("unreadable".utf8))
+    try originalSegment.write(to: damagedFile, options: .atomic)
+    store.reloadJobHistory()
+    await store.waitForJobHistoryRestore()
+    #expect(store.unavailableJobHistoryNotice == nil)
+    #expect(Set(store.jobs.map(\.id)) == Set([damaged.id, healthy.id, interrupted.id, new.id]))
+  }
+
+  @Test
+  func clearingHistoryPrunesGeneratedSegmentsButKeepsRecoverySnapshots() throws {
+    let root = try makeScenarioFixture(name: "history-prune", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let index = root.appendingPathComponent("jobs.json")
+    let segments = root.appendingPathComponent("job-records")
+    let history = JobHistoryStore(inlineByteLimit: 250)
+    var job = JobRecord(capability: sampleCapability(), runDirectory: root.path)
+    job.status = .succeeded
+    try history.upsert(job, at: index)
+    let first = try #require(FileManager.default.contentsOfDirectory(at: segments, includingPropertiesForKeys: nil).first)
+    let archive = try PersistenceRecoveryArchive().preserveOriginal(at: index, reason: "test")
+    let archivedIndex = try Data(contentsOf: archive)
+    let retainedBytes = try Data(contentsOf: first)
+    job.stdout = "Current version"
+    try history.upsert(job, at: index)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: segments.path).count == 2)
+    job.stdout = "Another version"
+    try history.upsert(job, at: index)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: segments.path).count == 2)
+    let note = segments.appendingPathComponent("retained-note.txt")
+    try Data("Local note".utf8).write(to: note, options: .withoutOverwriting)
+    try JobHistoryStore().persist(jobs: [], to: index)
+    #expect(try history.load(from: index)?.isEmpty == true)
+    #expect(try Set(FileManager.default.contentsOfDirectory(atPath: segments.path)) == [first.lastPathComponent, note.lastPathComponent])
+    #expect(try Data(contentsOf: first) == retainedBytes)
+    #expect(try Data(contentsOf: archive) == archivedIndex)
+  }
+
+  @Test
   func rejectedFullLogArchiveKeepsTheRedactedToolOutcome() async throws {
     let root = try makeScenarioFixture(name: "log-archive-outcome", files: [:])
     defer { try? FileManager.default.removeItem(at: root) }
@@ -71,6 +158,17 @@ extension ScientificWorkbenchTests {
     #expect(job.status == .blocked)
     #expect(job.warnings.contains { $0.contains("full stdout.txt") })
     #expect(!job.stdout.contains(sample))
+    try Data(#"{"tool":"profile_table","status":"BLOCKED","warnings":[{"message":"Tool warning"}]}"#.utf8)
+      .write(to: root.appendingPathComponent("summary.json"), options: .withoutOverwriting)
+    let historyURL = root.appendingPathComponent("snapshot/jobs.json")
+    try JobHistoryStore().persist(jobs: [job], to: historyURL)
+    var reopened = try #require(try JobHistoryStore().load(from: historyURL)?.first)
+    JobRunBundleService().hydrate(&reopened)
+    let artifactIDs = reopened.artifacts.map(\.id)
+    JobRunBundleService().hydrate(&reopened)
+    #expect(reopened.artifacts.map(\.id) == artifactIDs)
+    #expect(reopened.warnings.filter { $0.contains("full stdout.txt") }.count == 1)
+    #expect(reopened.warnings.contains("Tool warning"))
   }
 
   @Test
@@ -81,6 +179,57 @@ extension ScientificWorkbenchTests {
     let result = try await runner.run(command, onProcessExit: { await runner.cancelAll() })
     #expect(result.exitCode == 0)
     #expect(result.stdout == "terminal output")
+    #expect(!result.wasCancelled)
+  }
+
+  @Test
+  func processRunnerKeepsTheFirstTerminalEventAcrossSignalEscalation() async throws {
+    for cancelBeforeDeadline in [true, false] {
+      let root = try makeScenarioFixture(name: "cancel-timeout-precedence", files: [:])
+      defer { try? FileManager.default.removeItem(at: root) }
+      let ready = root.appendingPathComponent("ready")
+      let term = root.appendingPathComponent("term")
+      let clock = ReviewDeadlineClock()
+      let runner = ProcessRunner(defaultTimeoutSeconds: 1, deadlineClock: { clock.now() })
+      let command = ProcessCommand(executable: "/bin/sh", arguments: [
+        "-c", """
+          trap 'printf term > "$2"' TERM
+          trap ':' INT
+          printf 'partial output\n'
+          printf ready > "$1"
+          while :; do /bin/sleep 0.1; done
+          """, "fixture", ready.path, term.path
+      ], workingDirectory: root.path)
+      let partial = ReviewInterruptedOutput()
+      let run = Task {
+        try await runner.run(command, retainingLogs: RunLogArchive(runDirectory: root.path, secrets: []),
+          onInterrupted: { await partial.record($0) })
+      }
+      defer { run.cancel() }
+      try await waitForReviewMarker(ready)
+      if cancelBeforeDeadline {
+        let cancellation = Task { await runner.cancelAll() }
+        try await waitForReviewMarker(term)
+        clock.expire()
+        await cancellation.value
+        let result = try await run.value
+        #expect(result.wasCancelled)
+        #expect(result.stdout.contains("partial output"))
+      } else {
+        clock.expire()
+        await runner.cancelAll()
+        await #expect(throws: ProcessRunnerError.timedOut(1)) { try await run.value }
+        #expect(await partial.snapshot()?.stdout.contains("partial output") == true)
+      }
+    }
+  }
+
+  private func waitForReviewMarker(_ url: URL) async throws {
+    for _ in 0..<100 {
+      if FileManager.default.fileExists(atPath: url.path) { return }
+      try await Task.sleep(for: .milliseconds(30))
+    }
+    throw CocoaError(.fileNoSuchFile)
   }
 
   @Test
@@ -102,4 +251,24 @@ extension ScientificWorkbenchTests {
     try Data("x,y\n1,2\n".utf8).write(to: root.appendingPathComponent("artifacts/table.csv"))
     #expect(service.assess(job: job).stages.first { $0.title == "Artifact contract" }?.level == .fail)
   }
+}
+
+private final class ReviewDeadlineClock: @unchecked Sendable {
+  private let lock = NSLock()
+  private var instant = ContinuousClock.Instant.now
+
+  func now() -> ContinuousClock.Instant {
+    lock.withLock { instant }
+  }
+
+  func expire() {
+    lock.withLock { instant = instant.advanced(by: .seconds(2)) }
+  }
+}
+
+private actor ReviewInterruptedOutput {
+  private var output: InterruptedProcessOutput?
+
+  func record(_ value: InterruptedProcessOutput) { output = value }
+  func snapshot() -> InterruptedProcessOutput? { output }
 }
