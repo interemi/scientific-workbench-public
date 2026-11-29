@@ -20,7 +20,13 @@ struct JobHistoryStore {
     try loadRecovering(from: url)?.jobs
   }
 
-  func loadRecovering(from url: URL, normalizingInterrupted: Bool = true) throws -> JobHistoryLoadResult? {
+  func loadRecovering(from url: URL) throws -> JobHistoryLoadResult? {
+    try withHistoryLock(at: url, writing: false) {
+      try loadUnlocked(from: url, normalizingInterrupted: true)
+    }
+  }
+
+  private func loadUnlocked(from url: URL, normalizingInterrupted: Bool) throws -> JobHistoryLoadResult? {
     guard let data = try PersistenceFileAccess.readData(from: url, options: []) else { return nil }
     let object = try PersistenceFileAccess.jsonObject(from: data, kind: "job history")
     let version = try PersistenceFileAccess.schemaVersion(
@@ -49,9 +55,11 @@ struct JobHistoryStore {
     let decoded: [Result<JobRecord, Error>]
     if let segmented {
       // A missing segment leaves the index untouched so it can be restored and retried.
-      decoded = try segmented.order.map { id in
-        guard let digest = segmented.segments[id] else { throw SegmentUnavailable(identifier: id.uuidString) }
-        return .success(try readSegment(id: id, digest: digest, for: url))
+      decoded = segmented.order.map { id in
+        Result {
+          guard let digest = segmented.segments[id] else { throw SegmentUnavailable(identifier: id.uuidString) }
+          return try readSegment(id: id, digest: digest, for: url)
+        }
       }
     } else {
       decoded = (object["jobs"] as? [Any] ?? []).map { raw in
@@ -76,8 +84,13 @@ struct JobHistoryStore {
           jobs.append(job)
         }
       } catch {
-        diagnostics.discardedItemCount += 1
-        diagnostics.messages.append("Job record \(offset + 1) could not be decoded.")
+        if let segmented {
+          diagnostics.unavailableSegmentCount += 1
+          diagnostics.messages.append("Could not read job \(segmented.order[offset]). Its index reference was retained.")
+        } else {
+          diagnostics.discardedItemCount += 1
+          diagnostics.messages.append("Job record \(offset + 1) could not be decoded.")
+        }
       }
     }
 
@@ -88,7 +101,7 @@ struct JobHistoryStore {
   }
 
   func persist(jobs: [JobRecord], to url: URL) throws {
-    try withWriteLock(at: url) {
+    try withHistoryLock(at: url, writing: true) {
       try PersistenceFileAccess.validateWriteTarget(url)
       try write(jobs, to: url)
     }
@@ -97,7 +110,7 @@ struct JobHistoryStore {
   func upsert(
     _ job: JobRecord, at url: URL, insertIfMissing: Bool = true, restored: [RestoredChange] = []
   ) throws {
-    try withWriteLock(at: url) {
+    try withHistoryLock(at: url, writing: true) {
       let previous = try PersistenceFileAccess.readData(from: url)
       if let previous, let index = try segmentedIndex(
         PersistenceFileAccess.jsonObject(from: previous, kind: "job history"), at: url
@@ -106,7 +119,8 @@ struct JobHistoryStore {
         guard insertIfMissing || updated.segments[job.id] != nil else { return }
         for change in restored where change.updated.id != job.id {
           let id = change.updated.id
-          if let digest = updated.segments[id], try readSegment(id: id, digest: digest, for: url) == change.expected {
+          if let digest = updated.segments[id],
+             (try? readSegment(id: id, digest: digest, for: url)) == change.expected {
             updated.segments[id] = try writeSegment(change.updated, for: url)
           }
         }
@@ -115,7 +129,7 @@ struct JobHistoryStore {
         try writeIndex(updated, at: url)
         return
       }
-      let loaded = try loadRecovering(from: url, normalizingInterrupted: false)
+      let loaded = try loadUnlocked(from: url, normalizingInterrupted: false)
       var records = loaded?.jobs ?? []
       let restoredByID = Dictionary(uniqueKeysWithValues: restored.map { ($0.updated.id, $0) })
       records = records.map { record in
@@ -138,11 +152,19 @@ struct JobHistoryStore {
   }
 
   func rewriteRecovered(_ result: JobHistoryLoadResult, source: Data, at url: URL) throws -> URL {
-    try withWriteLock(at: url) {
+    try withHistoryLock(at: url, writing: true) {
       let reason = result.diagnostics.sourceVersion == Self.currentVersion
         ? "recovery" : "migration-v\(result.diagnostics.sourceVersion)"
       let archiveURL = try preserveOriginal(at: url, source: source, reason: reason)
-      try write(result.jobs, to: url)
+      let document = try PersistenceFileAccess.jsonObject(from: source, kind: "job history")
+      if var index = try segmentedIndex(document, at: url) {
+        for job in result.jobs {
+          index.segments[job.id] = try writeSegment(job, for: url)
+        }
+        try writeIndex(index, at: url)
+      } else {
+        try write(result.jobs, to: url)
+      }
       return archiveURL
     }
   }
@@ -169,6 +191,7 @@ struct JobHistoryStore {
     let data = try JSONEncoder.scientificWorkbench.encode(payload)
     if data.count <= inlineByteLimit {
       try data.write(to: url, options: [.atomic])
+      pruneSegments(at: url, referencedBy: nil)
     } else {
       var index = SegmentedIndex()
       for job in normalized {
@@ -237,27 +260,66 @@ struct JobHistoryStore {
   private func writeIndex(_ index: SegmentedIndex, at url: URL) throws {
     let data = try JSONEncoder.scientificWorkbench.encode(index)
     try PersistenceFileAccess.validateSize(data.count, at: url)
-    // Readers of the previous index can still read the immutable files it references.
     try data.write(to: url, options: [.atomic])
+    pruneSegments(at: url, referencedBy: index)
+  }
+
+  private func pruneSegments(at url: URL, referencedBy current: SegmentedIndex?) {
+    let manager = FileManager.default
+    let parent = url.deletingLastPathComponent()
+    let directory = parent.appendingPathComponent("job-records", isDirectory: true)
+    guard let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+          values.isSymbolicLink != true, values.isDirectory == true else { return }
+
+    var liveFiles = Set<String>()
+    func retain(_ index: SegmentedIndex) {
+      for (id, digest) in index.segments { liveFiles.insert("\(id.uuidString)-\(digest).json") }
+    }
+    if let current { retain(current) }
+    let recovery = parent.appendingPathComponent("recovery", isDirectory: true)
+    if manager.fileExists(atPath: recovery.path) {
+      guard let archives = try? manager.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil) else { return }
+      let historyPrefix = url.deletingPathExtension().lastPathComponent + "."
+      for archive in archives where archive.pathExtension == "json" && archive.lastPathComponent.hasPrefix(historyPrefix) {
+        guard let data = try? PersistenceFileAccess.readData(from: archive),
+              let object = try? PersistenceFileAccess.jsonObject(from: data, kind: "job history archive") else { return }
+        if object["segments"] != nil {
+          guard let index = try? segmentedIndex(object, at: archive) else { return }
+          retain(index)
+        }
+      }
+    }
+    guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return }
+    for file in files where !liveFiles.contains(file.lastPathComponent) {
+      guard file.lastPathComponent.range(
+        of: #"\A[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}-[0-9a-f]{64}\.json\z"#, options: .regularExpression
+      ) != nil, let metadata = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+        metadata.isRegularFile == true, metadata.isSymbolicLink != true else { continue }
+      try? manager.removeItem(at: file)
+    }
   }
 
   private func fingerprint(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }
 
-  private func withWriteLock<T>(at url: URL, _ operation: () throws -> T) throws -> T {
+  private func withHistoryLock<T>(at url: URL, writing: Bool, _ operation: () throws -> T) throws -> T {
     let directory = url.deletingLastPathComponent()
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    if writing {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
     let lock = directory.appendingPathComponent("jobs.lock")
-    let fd = open(lock.path, O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    let access = writing ? O_CREAT | O_RDWR : O_RDONLY
+    let fd = open(lock.path, access | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+    if fd < 0, !writing, errno == ENOENT { return try operation() }
+    guard fd >= 0 else { throw CocoaError(writing ? .fileWriteUnknown : .fileReadUnknown) }
     defer { close(fd) }
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
       throw PersistenceStoreError.unsafeFileType(lock.path)
     }
-    while flock(fd, LOCK_EX) != 0 {
-      guard errno == EINTR else { throw CocoaError(.fileWriteUnknown) }
+    while flock(fd, writing ? LOCK_EX : LOCK_SH) != 0 {
+      guard errno == EINTR else { throw CocoaError(writing ? .fileWriteUnknown : .fileReadUnknown) }
     }
     return try operation()
   }

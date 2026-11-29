@@ -91,7 +91,8 @@ struct JobRunBundleService {
         writeNextStepsIfMissing(for: job)
         let envelope = hydrate(&job, fallbackEnvelope: fallbackEnvelope, redact: redact)
         for stream in [RunLogStream.stdout, .stderr] where logRetentionFailures.contains(stream) {
-          job.warnings.append("Could not retain the full \(stream.fileName) log. A bounded redacted excerpt was used when available.")
+          let warning = Self.logRetentionWarning(stream)
+          if !job.warnings.contains(warning) { job.warnings.append(warning) }
         }
         if let provenance {
           do {
@@ -151,7 +152,12 @@ struct JobRunBundleService {
       runDirectory: job.runDirectory, stdoutFallback: job.stdout, includingCapture: includingCapture
     )
     let envelope = snapshot.envelope ?? fallbackEnvelope
-    job.artifacts = snapshot.artifacts
+    let retainedIDs = Dictionary(job.artifacts.map { ($0.relativePath, $0.id) }, uniquingKeysWith: { first, _ in first })
+    job.artifacts = snapshot.artifacts.map { artifact in
+      guard let id = retainedIDs[artifact.relativePath] else { return artifact }
+      return Artifact(id: id, path: artifact.path, relativePath: artifact.relativePath, byteCount: artifact.byteCount,
+                      artifactType: artifact.artifactType, label: artifact.label, primary: artifact.primary)
+    }
     if !includingCapture {
       job.command = redact(job.command)
       job.stdout = redact(job.stdout)
@@ -179,7 +185,9 @@ struct JobRunBundleService {
     job.contractVersion = envelope.contractVersion.map(redact)
     job.appStatus = envelope.appStatus.map(redact)
     job.originalModified = envelope.originalModified.map(redact)
-    job.warnings = envelope.warnings.map(redact)
+    let retainedWarnings = [RunLogStream.stdout, .stderr].map(Self.logRetentionWarning).filter(job.warnings.contains)
+    let toolWarnings = envelope.warnings.map(redact)
+    job.warnings = toolWarnings + retainedWarnings.filter { !toolWarnings.contains($0) }
     job.structuredErrors = envelope.errors.compactMap { error in
       guard let message = error.message, !message.isEmpty else { return nil }
       return JobStructuredError(
@@ -204,6 +212,10 @@ struct JobRunBundleService {
     job.previewArtifactTypes = envelope.appHints?.previewArtifactTypes.map(redact) ?? []
     job.tags = envelope.appHints?.tags.map(redact) ?? []
     return envelope
+  }
+
+  private static func logRetentionWarning(_ stream: RunLogStream) -> String {
+    "Could not retain the full \(stream.fileName) log. A bounded redacted excerpt was used when available."
   }
 
   func capture(for job: JobRecord, redact: (String) -> String) throws -> JobRunCapture {

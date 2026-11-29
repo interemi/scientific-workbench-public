@@ -101,13 +101,21 @@ required_copy = [
     "API keys are never exported or imported.",
     "Maximum time for each capability process.",
     "No API key required. Uses a local Ollama server.",
-    "OpenAI, Grok/xAI, and Gemini remain optional cloud providers",
+    "OpenAI, Grok/xAI, and Gemini are optional cloud providers.",
+    "Save Connections stores their API keys in Keychain.",
+    "This isolated session keeps API keys in memory until it closes.",
     "Local AI is optional; deterministic planning and Core workflows need no model.",
     "Ollama and the deterministic local planner are not affected.",
 ]
 missing_copy = [needle for needle in required_copy if needle not in settings]
 if missing_copy:
     fail("missing safety/setup copy: " + ", ".join(missing_copy))
+
+if not re.search(
+    r'Text\(store\.credentialsAreSessionOnly\s*\?\s*"This isolated session[^"]+"\s*:\s*"[^"]+Keychain\."\)',
+    settings,
+):
+    fail("Settings must explain the Keychain and session-only credential modes")
 
 def locked_requirement_count(name: str) -> int:
     lock = root / "distribution/locks" / name

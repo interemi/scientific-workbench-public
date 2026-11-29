@@ -1,9 +1,14 @@
+import CryptoKit
 import Foundation
 
 enum LaunchSessionStoreFactory {
   struct InvalidSession: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+  }
+
+  static func sessionIdentifier(for name: String) -> String {
+    SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
   @MainActor
@@ -25,10 +30,17 @@ enum LaunchSessionStoreFactory {
         throw InvalidSession(message: "Persistent isolated sessions require absolute output, skill, and Python paths.")
       }
 
-      let suiteName = "com.interemi.scientific-workbench.acceptance.\(name)"
+      let identifier = sessionIdentifier(for: name)
+      let suiteName = "com.interemi.scientific-workbench.acceptance.\(identifier)"
       guard let defaults = UserDefaults(suiteName: suiteName) else {
         throw InvalidSession(message: "Could not create isolated Scientific Workbench preferences.")
       }
+      let session = acceptanceRoot.appendingPathComponent(identifier, isDirectory: true)
+      let state = session.appendingPathComponent("state", isDirectory: true)
+      if let legacy = options.legacySessionStateDirectory {
+        try importLegacySessionState(legacy, to: state)
+      }
+
       // Use only the named domain. UserDefaults lookups can fall back to global app preferences.
       let preferences = defaults.persistentDomain(forName: suiteName) ?? [:]
       if preferences["outputRootPath"] == nil {
@@ -38,18 +50,32 @@ enum LaunchSessionStoreFactory {
       defaults.set(python, forKey: "pythonExecutable")
       defaults.set(AIProvider.ollama.rawValue, forKey: "aiProvider")
 
-      let session = acceptanceRoot.appendingPathComponent(name, isDirectory: true)
-      return WorkbenchStore(
+      let store = WorkbenchStore(
         loadSecrets: false,
         defaults: defaults,
         loadPersistedState: true,
         deferJobHistoryHydration: deferJobHistoryHydration,
         credentialStore: SessionCloudCredentialStore(),
         firstRunExampleLibraryRoot: session.appendingPathComponent("examples", isDirectory: true),
-        isolatedPersistenceDirectory: session.appendingPathComponent("state", isDirectory: true)
+        isolatedPersistenceDirectory: state
       )
+      if !FileManager.default.fileExists(atPath: state.path) {
+        let oldState = URL(fileURLWithPath: outputRoot).appendingPathComponent(".scientificworkbench")
+        let previousSessionState = acceptanceRoot.appendingPathComponent("\(name)/state")
+        if [oldState, previousSessionState].contains(where: { directory in
+          ["jobs.json", "agent_state.json"].contains {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+          }
+        }) {
+          store.persistenceRecoveryNotice = "An older state directory is available. To recover a known session, launch with --agent-import-legacy-session-state and a reviewed copy of that directory."
+        }
+      }
+      return store
     }
 
+    guard options.legacySessionStateDirectory == nil else {
+      throw InvalidSession(message: "Importing legacy state requires a named persistent isolated session.")
+    }
     if options.isolatedSession {
       guard let defaults = UserDefaults(suiteName: "Scientific-Workbench-Isolated-\(UUID().uuidString)") else {
         throw InvalidSession(message: "Could not create isolated Scientific Workbench preferences.")
@@ -66,6 +92,36 @@ enum LaunchSessionStoreFactory {
       loadSecrets: options.aiProvider?.requiresAPIKey ?? true,
       deferJobHistoryHydration: deferJobHistoryHydration
     )
+  }
+
+  private static func importLegacySessionState(_ path: String, to target: URL) throws {
+    let manager = FileManager.default
+    let source = URL(fileURLWithPath: path, isDirectory: true)
+    guard path.hasPrefix("/"), let values = try? source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+          values.isDirectory == true, values.isSymbolicLink != true else {
+      throw InvalidSession(message: "Select an absolute path to a reviewed copy of the legacy state directory.")
+    }
+    guard !manager.fileExists(atPath: target.path) else {
+      throw InvalidSession(message: "This session already has state. Select a new session name for the import.")
+    }
+    let jobs = try JobHistoryStore().loadRecovering(from: source.appendingPathComponent("jobs.json"))
+    let agent = try AgentStateStore().loadRecovering(from: source.appendingPathComponent("agent_state.json"))
+    guard jobs != nil || agent != nil,
+          jobs?.diagnostics.unavailableSegmentCount ?? 0 == 0,
+          jobs?.diagnostics.discardedItemCount ?? 0 == 0,
+          agent?.diagnostics.discardedItemCount ?? 0 == 0 else {
+      throw InvalidSession(message: "The legacy copy is empty or incomplete. Review it before importing.")
+    }
+    let staging = target.deletingLastPathComponent().appendingPathComponent(".state-import-\(UUID().uuidString)")
+    try manager.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: staging) }
+    if let jobs {
+      try JobHistoryStore().persist(jobs: jobs.jobs, to: staging.appendingPathComponent("jobs.json"))
+    }
+    if let agent {
+      try AgentStateStore().persist(snapshot: agent.snapshot, to: staging.appendingPathComponent("agent_state.json"))
+    }
+    try manager.moveItem(at: staging, to: target)
   }
 
   @MainActor

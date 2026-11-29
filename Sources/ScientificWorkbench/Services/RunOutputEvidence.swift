@@ -10,7 +10,7 @@ enum RunEvidenceUnavailable: Error, Sendable {
     case .missingArtifact: "The registered artifact is missing or unreadable."
     case .missingSummary: "The registered summary is missing or unreadable."
     case .ambiguousSummary: "Multiple registered summaries match. Select a single artifact to review."
-    case .missingProvenance: "The job has no readable provenance record matching this run and tool."
+    case .missingProvenance: "The retained provenance cannot identify this output. Rerun the job to record its output identity."
     case .changedArtifact: "The current artifact does not match a recorded output hash."
     case .invalidSummary: "The summary did not contain usable measurements or diagnostics for this tool."
     case .invalidTableRange: "The selected table range is unavailable or exceeds the supported size."
@@ -24,7 +24,7 @@ struct RunOutputEvidence {
   let source: String
   private let output: JobRunProvenance.Output
 
-  init(artifact: Artifact, job: JobRecord) throws {
+  init(artifact: Artifact, job: JobRecord, provenance: JobRunProvenance? = nil) throws {
     guard job.status == .succeeded else { throw RunEvidenceUnavailable.unfinishedJob }
     let inspection = ArtifactInspectionService()
     guard job.artifacts.contains(artifact), let preview = inspection.previewURL(for: artifact, in: job) else {
@@ -39,7 +39,8 @@ struct RunOutputEvidence {
     }
     source = String(url.path.dropFirst(prefix.count))
 
-    guard let provenance = Self.provenance(for: job), provenance.status == .succeeded else {
+    guard let provenance = provenance ?? Self.provenance(for: job), provenance.status == .succeeded,
+          provenance.jobID == job.id, provenance.tool.capabilityID == job.capabilityID else {
       throw RunEvidenceUnavailable.missingProvenance
     }
     let candidates: [JobRunProvenance.Output]

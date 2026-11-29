@@ -141,6 +141,46 @@ extension ScientificWorkbenchTests {
   }
 
   @Test
+  func legacyDuckDBPreviewWithoutPathEvidenceIsNotOfferedForExport() async throws {
+    let root = try makeScenarioFixture(name: "legacy-duckdb-preview", files: [
+      "run/tables/duckdb_preview.csv": "id,flux\n1,0.42\n",
+      "run/summary.json": #"{"tool":"duckdb_workbench","status":"ok"}"#
+    ])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let run = root.appendingPathComponent("run")
+    let capability = CapabilityEntry(id: "duckdb_workbench", label: "DuckDB", script: "scripts/duckdb_workbench.py",
+      visibleBlock: "tables", kind: "golden_path", supportLevel: "stable", platform: "portable",
+      requiresDatanalysis: false, preflightMode: "none", smokeTier: "full", shortDescription: "Query tables.")
+    var job = JobRecord(capability: capability, runDirectory: run.path)
+    job.status = .succeeded
+    job.artifacts = ArtifactDiscovery().discover(in: run.path)
+    let service = RunProvenanceService()
+    let start = await service.captureStart(
+      request: .init(capabilityID: capability.id, inputPaths: [], outputDirectory: run.path, rawArguments: ""),
+      capability: capability, skillRoot: root.path, outputRootConfirmationUsed: false, secrets: []
+    )
+    let provenance = try service.write(start: start, job: job)
+    job.artifacts.append(provenance)
+    let artifact = try #require(job.artifacts.first { $0.relativePath == "tables/duckdb_preview.csv" })
+    let packages = PortableRunPackageService()
+    #expect(packages.outputAvailability(for: job).candidates.map(\.id) == [artifact.id])
+
+    var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: provenance.url)) as? [String: Any])
+    let records = try #require(object["outputs"] as? [[String: Any]])
+    object["outputs"] = records.map { $0.filter { $0.key != "relativePathSHA256" } }
+    try JSONSerialization.data(withJSONObject: object).write(to: provenance.url, options: .atomic)
+    let legacyChoice = packages.outputAvailability(for: job)
+    #expect(legacyChoice.candidates.isEmpty && legacyChoice.unavailableCount == 1)
+    #expect(throws: RunEvidenceUnavailable.missingProvenance) {
+      try packages.export(job: job, selection: .init(outputIDs: [artifact.id]),
+                          to: root.appendingPathComponent("legacy.zip"), secrets: [])
+    }
+    let metadata = try packages.export(job: job, selection: .init(),
+      to: root.appendingPathComponent("evidence-only.zip"), secrets: [])
+    #expect(!metadata.includesSelectedData)
+  }
+
+  @Test
   func portableZIPKeepsBinaryBytesAndRejectsUnsupportedMemberNames() throws {
     let members = ["readme.md": Data("Verified members\n".utf8), "outputs/output-1.png": Data([0, 0x80, 0xFF, 0])]
     let canonical = try PortableRunZIP.encode(members)

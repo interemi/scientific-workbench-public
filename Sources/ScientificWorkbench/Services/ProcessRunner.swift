@@ -134,7 +134,7 @@ actor ProcessRunner {
   static let defaultMaximumCapturedOutputBytes = 4 * 1024 * 1024
   static let defaultMaximumTemporaryOutputBytesPerStream = 256 * 1024 * 1024
 
-  private var activeProcesses: [UUID: ProcessGroupProcess] = [:]
+  private var activeProcesses: [UUID: (process: ProcessGroupProcess, deadline: ContinuousClock.Instant?)] = [:]
   private var cancelledProcesses: Set<UUID> = []
   private var cancellationGeneration: UInt64 = 0
   private var isShuttingDown = false
@@ -143,12 +143,14 @@ actor ProcessRunner {
   private let defaultTimeoutSeconds: TimeInterval
   private let maximumCapturedOutputBytes: Int
   private let maximumTemporaryOutputBytesPerStream: Int
+  private let deadlineClock: @Sendable () -> ContinuousClock.Instant
   private let parentEnvironment: @Sendable () -> [String: String]
 
   init(
     defaultTimeoutSeconds: TimeInterval = ProcessRunner.defaultTimeoutSeconds,
     maximumCapturedOutputBytes: Int = ProcessRunner.defaultMaximumCapturedOutputBytes,
     maximumTemporaryOutputBytesPerStream: Int = ProcessRunner.defaultMaximumTemporaryOutputBytesPerStream,
+    deadlineClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
     parentEnvironment: @escaping @Sendable () -> [String: String] = {
       ProcessInfo.processInfo.environment
     }
@@ -156,17 +158,20 @@ actor ProcessRunner {
     self.defaultTimeoutSeconds = defaultTimeoutSeconds
     self.maximumCapturedOutputBytes = max(256, maximumCapturedOutputBytes)
     self.maximumTemporaryOutputBytesPerStream = max(1, maximumTemporaryOutputBytesPerStream)
+    self.deadlineClock = deadlineClock
     self.parentEnvironment = parentEnvironment
   }
 
   func cancelAll() async {
     cancellationGeneration &+= 1
-    let running = activeProcesses.filter { _, process in
-      (try? process.poll()) == true || process.groupIsAlive()
+    let now = deadlineClock()
+    let running = activeProcesses.filter { _, active in
+      guard active.deadline.map({ now < $0 }) ?? true else { return false }
+      return (try? active.process.poll()) == true || active.process.groupIsAlive()
     }
     cancelledProcesses.formUnion(running.keys)
-    for process in running.values {
-      await stop(process)
+    for active in running.values {
+      await stop(active.process)
     }
   }
 
@@ -198,6 +203,8 @@ actor ProcessRunner {
       }
     }
     let startedAt = Date()
+    let timeoutSeconds = command.timeoutSeconds ?? defaultTimeoutSeconds
+    let deadline = timeoutSeconds > 0 ? deadlineClock().advanced(by: .seconds(timeoutSeconds)) : nil
     let tempRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("Scientific-Workbench-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(
@@ -235,14 +242,11 @@ actor ProcessRunner {
       standardOutput: stdoutHandle,
       standardError: stderrHandle
     )
-    activeProcesses[processID] = process
+    activeProcesses[processID] = (process, deadline)
     defer {
       activeProcesses[processID] = nil
       cancelledProcesses.remove(processID)
     }
-    let timeoutSeconds = command.timeoutSeconds ?? defaultTimeoutSeconds
-    let deadline = timeoutSeconds > 0 ? startedAt.addingTimeInterval(timeoutSeconds) : nil
-
     do {
       while true {
         let parentIsRunning = try process.poll()
@@ -262,7 +266,7 @@ actor ProcessRunner {
         if Task.isCancelled || isShuttingDown {
           throw ProcessRunnerError.cancelled
         }
-        if let deadline, Date() >= deadline {
+        if let deadline, deadlineClock() >= deadline, !cancelledProcesses.contains(processID) {
           throw ProcessRunnerError.timedOut(timeoutSeconds)
         }
         do {
@@ -272,8 +276,8 @@ actor ProcessRunner {
         }
       }
     } catch {
-      await stop(process)
       activeProcesses[processID] = nil
+      await stop(process)
       await onProcessExit?()
       if archive != nil || onInterrupted != nil {
         let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)

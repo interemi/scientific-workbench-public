@@ -120,7 +120,16 @@ struct PortableRunPackageService {
     "numbers-parser": "numbers_parser", "jupyter_client": "jupyter_client",
   ]
 
-  func outputCandidates(for job: JobRecord) -> [Artifact] {
+  func outputAvailability(for job: JobRecord) -> (candidates: [Artifact], unavailableCount: Int) {
+    let eligible = eligibleOutputs(for: job)
+    guard !eligible.isEmpty, let provenance = RunOutputEvidence.provenance(for: job) else {
+      return ([], eligible.count)
+    }
+    let candidates = eligible.filter { (try? RunOutputEvidence(artifact: $0, job: job, provenance: provenance)) != nil }
+    return (candidates, eligible.count - candidates.count)
+  }
+
+  private func eligibleOutputs(for job: JobRecord) -> [Artifact] {
     guard job.status == .succeeded else { return [] }
     let inspection = ArtifactInspectionService()
     return job.artifacts.filter { artifact in
@@ -166,7 +175,7 @@ struct PortableRunPackageService {
   private func assemble(job: JobRecord, selection: Selection, secrets: [String]) throws -> [String: Data] {
     guard job.status == .succeeded, let record = RunOutputEvidence.provenance(for: job),
           record.status == .succeeded else { throw Unavailable.provenance }
-    let candidates = outputCandidates(for: job).filter { selection.outputIDs.contains($0.id) }
+    let candidates = eligibleOutputs(for: job).filter { selection.outputIDs.contains($0.id) }
     let matchedFixtures = fixtures(in: record.inputs).filter { selection.fixtureIDs.contains($0.input) }
     guard candidates.count == selection.outputIDs.count, matchedFixtures.count == selection.fixtureIDs.count,
           candidates.count + matchedFixtures.count + Self.fixedMembers.count + 2 <= PortableRunZIP.maximumMembers else {
@@ -199,7 +208,7 @@ struct PortableRunPackageService {
       guard let format = PortableRunContent.Format(rawValue: artifact.url.pathExtension.lowercased()) else {
         throw Unavailable.selection
       }
-      let retained = try RunOutputEvidence(artifact: artifact, job: job)
+      let retained = try RunOutputEvidence(artifact: artifact, job: job, provenance: record)
       let limit = Int64(PortableRunZIP.maximumMemberBytes)
       let captured = RunFileFingerprint.readSample(retained.url, maximumBytes: limit, range: 0..<limit)
       if captured.fingerprint.state == .overBudget { throw PortableRunZIP.Invalid.size }

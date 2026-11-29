@@ -32,10 +32,11 @@ struct ResultsView: View {
           JobIdentityView(store: store, job: job)
             .padding(.horizontal)
 
-          if store.canPrepareMixedDataFollowUp(for: job) {
+          if let folder = store.mixedDataFollowUpFolder(for: job) {
+            let folderAvailable = store.canPrepareMixedDataFollowUp(for: job)
             VStack(alignment: .leading, spacing: 6) {
               Button("Inspect folder data") {
-                if !store.inputPaths.isEmpty && store.inputPaths != job.requestInputPaths {
+                if !store.inputPaths.isEmpty && store.inputPaths.map(FilesystemPath.canonicalURL) != [folder] {
                   pendingMixedFollowUpJob = job
                   isReplacingInputSelection = true
                 } else {
@@ -43,8 +44,10 @@ struct ResultsView: View {
                 }
               }
               .accessibilityIdentifier("results.mixed-data-follow-up")
-              .disabled(store.hasActiveJob)
-              Text("Prepares a separate table and data inventory with the same folder. Review it before running; no combined scientific conclusion is produced.")
+              .disabled(store.hasActiveJob || !folderAvailable)
+              Text(folderAvailable
+                ? "Prepares a separate table and data inventory with the same folder. Review it before running."
+                : "Reconnect or restore the original input folder to prepare a follow-up.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }

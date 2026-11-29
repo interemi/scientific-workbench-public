@@ -43,13 +43,14 @@ extension ScientificWorkbenchTests {
   @MainActor
   func persistentAcceptanceSessionKeepsPreferencesSeparateAcrossLaunches() throws {
     let sessionName = "P004_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-    let suiteName = "com.interemi.scientific-workbench.acceptance.\(sessionName)"
+    let identity = LaunchSessionStoreFactory.sessionIdentifier(for: sessionName)
+    let suiteName = "com.interemi.scientific-workbench.acceptance.\(identity)"
     defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
 
     let outputRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("Scientific-Workbench-Acceptance-\(UUID().uuidString)", isDirectory: true)
     let acceptanceRoot = outputRoot.appendingPathComponent("acceptance-sessions")
-    let exampleRoot = acceptanceRoot.appendingPathComponent("\(sessionName)/examples", isDirectory: true)
+    let exampleRoot = acceptanceRoot.appendingPathComponent("\(identity)/examples", isDirectory: true)
     defer {
       try? FileManager.default.removeItem(at: outputRoot)
     }
@@ -116,15 +117,69 @@ extension ScientificWorkbenchTests {
     #expect(secondStore.skillRootPath == options.skillRootPath)
     #expect(secondStore.pythonExecutable == options.pythonExecutable)
     #expect(UserDefaults.standard.string(forKey: "outputRootPath") == previousStandardRoot)
-    let anotherName = sessionName + "_2"
+    let anotherName = sessionName.lowercased()
+    let otherIdentity = LaunchSessionStoreFactory.sessionIdentifier(for: anotherName)
     defer {
-      let otherSuite = "com.interemi.scientific-workbench.acceptance.\(anotherName)"
+      let otherSuite = "com.interemi.scientific-workbench.acceptance.\(otherIdentity)"
       UserDefaults(suiteName: otherSuite)?.removePersistentDomain(forName: otherSuite)
     }
     options.persistentIsolatedSessionName = anotherName
     let thirdStore = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptanceRoot)
     #expect(thirdStore.jobs.isEmpty)
+    #expect(thirdStore.outputRootPath == separateOutput.path)
+    let otherState = acceptanceRoot.appendingPathComponent("\(otherIdentity)/state/jobs.json")
+    try JobHistoryStore().persist(jobs: [normalJob], to: otherState)
+    let reopenedOther = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptanceRoot)
+    #expect(reopenedOther.jobs.map(\.id) == [normalJob.id])
     #expect(try Data(contentsOf: normalHistory) == original)
+  }
+
+  @Test
+  @MainActor
+  func explicitAcceptanceImportRestoresLegacyHistoryAndUnfinishedWorkflow() throws {
+    let root = try makeScenarioFixture(name: "acceptance-legacy-import", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let legacy = root.appendingPathComponent("reviewed-state")
+    let acceptance = root.appendingPathComponent("new-sessions")
+    let output = root.appendingPathComponent("outputs")
+    let historyURL = legacy.appendingPathComponent("jobs.json")
+    let agentURL = legacy.appendingPathComponent("agent_state.json")
+    let capability = sampleCapability()
+    let steps = ["Finished", "Pending"].map {
+      AgentPlanStep(capabilityID: capability.id, summary: $0, rawArguments: "", usesInputs: false, usesPreviousOutput: false)
+    }
+    let plan = AgentPlan(title: "Legacy session plan", rationale: "Resume", steps: steps, source: .local)
+    var job = JobRecord(capability: capability, runDirectory: output.appendingPathComponent("run").path)
+    job.status = .succeeded
+    let execution = AgentPlanStepExecution(stepID: steps[0].id, capabilityID: capability.id, jobID: job.id,
+                                            status: .succeeded, runDirectory: job.runDirectory, finishedAt: nil)
+    try JobHistoryStore().persist(jobs: [job], to: historyURL)
+    try AgentStateStore().persist(snapshot: .init(agentPlan: plan, stepExecutions: [execution],
+      lastWorkflowSummaryPath: nil, agentStatusMessage: "Resume"), to: agentURL)
+    let originalHistory = try Data(contentsOf: historyURL)
+    let originalState = try Data(contentsOf: agentURL)
+    let name = "Legacy_\(UUID().uuidString)"
+    let suite = "com.interemi.scientific-workbench.acceptance.\(LaunchSessionStoreFactory.sessionIdentifier(for: name))"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    var options = LaunchAutomationOptions.parse([
+      "Scientific Workbench", "--agent-persistent-isolated-session", name,
+      "--agent-output-root", output.path, "--agent-skill-root", root.path,
+      "--agent-python-executable", "/usr/bin/python3",
+      "--agent-import-legacy-session-state", legacy.path
+    ])
+    let store = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptance)
+    #expect(store.jobs.map(\.id) == [job.id])
+    #expect(store.agentPlan?.id == plan.id)
+    #expect(store.agentPlanStepExecutions[steps[0].id]?.jobID == job.id)
+    #expect(store.agentPlanStepExecutions[steps[1].id] == nil)
+    #expect(throws: LaunchSessionStoreFactory.InvalidSession.self) {
+      try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptance)
+    }
+    options.legacySessionStateDirectory = nil
+    let reopened = try LaunchSessionStoreFactory.makeStore(options: options, acceptanceRoot: acceptance)
+    #expect(reopened.agentPlan?.id == plan.id)
+    #expect(try Data(contentsOf: historyURL) == originalHistory)
+    #expect(try Data(contentsOf: agentURL) == originalState)
   }
 
   @Test

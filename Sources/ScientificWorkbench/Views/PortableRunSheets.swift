@@ -7,6 +7,9 @@ struct PortableRunExportSheet: View {
   let store: WorkbenchStore
   let job: JobRecord
   @State private var fixtures: [PortableRunPackageService.Fixture] = []
+  @State private var candidates: [Artifact] = []
+  @State private var unavailableCount = 0
+  @State private var loaded = false
   @State private var outputs: Set<UUID> = []
   @State private var includedFixtures: Set<Int> = []
   @State private var exporting = false
@@ -21,7 +24,6 @@ struct PortableRunExportSheet: View {
         .foregroundStyle(.secondary)
       ScrollView {
         VStack(alignment: .leading, spacing: 10) {
-          let candidates = PortableRunPackageService().outputCandidates(for: job)
           if !candidates.isEmpty {
             Text("Output files").font(.headline)
             Text("Review the content before sharing. Selected tables and images can contain research data.")
@@ -42,7 +44,11 @@ struct PortableRunExportSheet: View {
               Toggle("Input \(fixture.input) · \(fixture.ext.uppercased())", isOn: selectedFixture(fixture.input))
             }
           }
-          if candidates.isEmpty && fixtures.isEmpty {
+          if unavailableCount > 0 {
+            Text("Output files with unverified provenance are unavailable. Rerun the job to export those files with verified evidence.")
+              .foregroundStyle(.secondary)
+          }
+          if loaded && candidates.isEmpty && fixtures.isEmpty {
             Text("Only the run evidence is available for this package.")
               .foregroundStyle(.secondary)
           }
@@ -60,7 +66,7 @@ struct PortableRunExportSheet: View {
           .keyboardShortcut(.cancelAction)
           .disabled(exporting)
         Button("Save ZIP…", action: save)
-          .disabled(exporting || saved)
+          .disabled(!loaded || exporting || saved)
           .accessibilityIdentifier("jobs.portable-export.save")
       }
     }
@@ -69,9 +75,14 @@ struct PortableRunExportSheet: View {
     .interactiveDismissDisabled(exporting)
     .task(id: job.id) {
       let original = job
-      fixtures = await Task.detached(priority: .utility) {
-        PortableRunPackageService().fixtureCandidates(for: original)
+      let result = await Task.detached(priority: .utility) {
+        let service = PortableRunPackageService()
+        return (service.outputAvailability(for: original), service.fixtureCandidates(for: original))
       }.value
+      guard !Task.isCancelled else { return }
+      (candidates, unavailableCount) = result.0
+      fixtures = result.1
+      loaded = true
     }
   }
 
