@@ -28,6 +28,12 @@ struct JobHistoryStore {
 
   private func loadUnlocked(from url: URL, normalizingInterrupted: Bool) throws -> JobHistoryLoadResult? {
     guard let data = try PersistenceFileAccess.readData(from: url, options: []) else { return nil }
+    return try decodeHistory(data, at: url, normalizingInterrupted: normalizingInterrupted)
+  }
+
+  private func decodeHistory(
+    _ data: Data, at url: URL, normalizingInterrupted: Bool
+  ) throws -> JobHistoryLoadResult {
     let object = try PersistenceFileAccess.jsonObject(from: data, kind: "job history")
     let version = try PersistenceFileAccess.schemaVersion(
       in: object,
@@ -122,11 +128,13 @@ struct JobHistoryStore {
           let id = change.updated.id
           if let digest = updated.segments[id],
              (try? readSegment(id: id, digest: digest, for: url)) == change.expected {
-            updated.segments[id] = try writeSegment(change.updated, for: url)
+            updated.segments[id] = try writeSegment(change.updated, for: url, protection: protected)
           }
         }
         if updated.segments[job.id] == nil { updated.order.insert(job.id, at: 0) }
-        updated.segments[job.id] = try writeSegment(Self.deduplicatedIdentifiers(in: job).job, for: url)
+        updated.segments[job.id] = try writeSegment(
+          Self.deduplicatedIdentifiers(in: job).job, for: url, protection: protected
+        )
         try writeIndex(updated, at: url, protecting: protected)
         return
       }
@@ -161,13 +169,27 @@ struct JobHistoryStore {
       if var index = try segmentedIndex(document, at: url) {
         let protected = archiveSegmentProtection(at: url)
         for job in result.jobs {
-          index.segments[job.id] = try writeSegment(job, for: url)
+          index.segments[job.id] = try writeSegment(job, for: url, protection: protected)
         }
         try writeIndex(index, at: url, protecting: protected)
       } else {
         try write(result.jobs, to: url)
       }
       return archiveURL
+    }
+  }
+
+  func recoverUnreadable(at url: URL) throws -> URL? {
+    try withHistoryLock(at: url, writing: true) {
+      guard let source = try PersistenceFileAccess.readData(from: url, options: []) else { return nil }
+      do {
+        _ = try decodeHistory(source, at: url, normalizingInterrupted: false)
+        return nil
+      } catch let error as PersistenceStoreError where error.canRecoverByArchiving {
+        let archive = try preserveOriginal(at: url, source: source, reason: "corrupt")
+        try write([], to: url)
+        return archive
+      }
     }
   }
 
@@ -199,7 +221,7 @@ struct JobHistoryStore {
       var index = SegmentedIndex()
       for job in normalized {
         index.order.append(job.id)
-        index.segments[job.id] = try writeSegment(job, for: url)
+        index.segments[job.id] = try writeSegment(job, for: url, protection: protected)
       }
       try writeIndex(index, at: url, protecting: protected)
     }
@@ -247,20 +269,24 @@ struct JobHistoryStore {
     return record
   }
 
-  private func writeSegment(_ job: JobRecord, for url: URL) throws -> String {
+  private func writeSegment(_ job: JobRecord, for url: URL, protection: SegmentProtection?) throws -> String {
     let data = try JSONEncoder.scientificWorkbench.encode(job)
     let digest = fingerprint(data)
     let file = try segmentURL(id: job.id, digest: digest, for: url)
     try PersistenceFileAccess.validateSize(data.count, at: file)
     try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-    if try PersistenceFileAccess.readData(from: file) != data {
+    let previous = try PersistenceFileAccess.readData(from: file)
+    if previous != data {
       try PersistenceFileAccess.validateWriteTarget(file)
       try data.write(to: file, options: [.atomic])
+      if previous == nil, let epochs = protection?.unreadableArchiveEpochs, !epochs.isEmpty {
+        setSegmentEpochs(epochs, on: file)
+      }
     }
     return digest
   }
 
-  private func writeIndex(_ index: SegmentedIndex, at url: URL, protecting protected: Set<String>?) throws {
+  private func writeIndex(_ index: SegmentedIndex, at url: URL, protecting protected: SegmentProtection?) throws {
     let data = try JSONEncoder.scientificWorkbench.encode(index)
     try PersistenceFileAccess.validateSize(data.count, at: url)
     try data.write(to: url, options: [.atomic])
@@ -269,24 +295,29 @@ struct JobHistoryStore {
 
   private struct ArchiveSegmentSnapshot: Codable {
     let archiveSHA256: String
-    let filenames: [String]
+    let epoch: UUID?
   }
 
-  // Capture protection before any new segments are generated, while holding the history lock.
-  private func archiveSegmentProtection(at url: URL) -> Set<String>? {
+  private struct SegmentProtection {
+    var referencedFiles: Set<String> = []
+    var unreadableArchiveEpochs: Set<UUID> = []
+  }
+
+  // Start archive epochs before writing derived segments, under the history lock.
+  private func archiveSegmentProtection(at url: URL) -> SegmentProtection? {
     let manager = FileManager.default
     let recovery = url.deletingLastPathComponent().appendingPathComponent("recovery", isDirectory: true)
-    guard manager.fileExists(atPath: recovery.path) else { return [] }
+    guard manager.fileExists(atPath: recovery.path) else { return SegmentProtection() }
     guard let metadata = try? recovery.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
           metadata.isDirectory == true, metadata.isSymbolicLink != true,
           let archives = try? manager.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil) else { return nil }
     let prefix = url.deletingPathExtension().lastPathComponent + "."
-    var protected = Set<String>()
+    var protected = SegmentProtection()
     for archive in archives where archive.pathExtension == "json" && archive.lastPathComponent.hasPrefix(prefix) {
       guard let data = try? PersistenceFileAccess.readData(from: archive) else { return nil }
       if let object = try? PersistenceFileAccess.jsonObject(from: data, kind: "job history archive") {
         if let index = try? segmentedIndex(object, at: archive) {
-          protected.formUnion(segmentNames(in: index))
+          protected.referencedFiles.formUnion(segmentNames(in: index))
           continue
         }
         if object["segments"] == nil, object["jobs"] is [Any],
@@ -295,28 +326,48 @@ struct JobHistoryStore {
           continue
         }
       }
-      guard let snapshot = try? protectUnreadableArchive(archive, data: data, history: url) else { return nil }
-      protected.formUnion(snapshot)
+      guard let epoch = try? protectionEpoch(for: archive, data: data) else { return nil }
+      protected.unreadableArchiveEpochs.insert(epoch)
     }
     return protected
   }
 
-  private func protectUnreadableArchive(_ archive: URL, data: Data, history: URL) throws -> [String] {
+  private func protectionEpoch(for archive: URL, data: Data) throws -> UUID {
     let marker = archive.appendingPathExtension("segment-protection")
     let digest = fingerprint(data)
     if let retained = try PersistenceFileAccess.readData(from: marker),
        let snapshot = try? JSONDecoder.scientificWorkbench.decode(ArchiveSegmentSnapshot.self, from: retained),
-       snapshot.archiveSHA256 == digest {
-      return snapshot.filenames
+       snapshot.archiveSHA256 == digest, let epoch = snapshot.epoch {
+      return epoch
     }
-    // The old index cannot tell us which existing files it references.
-    let filenames = try generatedSegments(at: history).map(\.lastPathComponent).sorted()
-    let snapshot = ArchiveSegmentSnapshot(archiveSHA256: digest, filenames: filenames)
+    // Older filename snapshots could not account for segments restored later.
+    let epoch = UUID()
+    let snapshot = ArchiveSegmentSnapshot(archiveSHA256: digest, epoch: epoch)
     try PersistenceFileAccess.validateWriteTarget(marker)
     let payload = try JSONEncoder.scientificWorkbench.encode(snapshot)
     try PersistenceFileAccess.validateSize(payload.count, at: marker)
     try payload.write(to: marker, options: [.atomic])
-    return filenames
+    return epoch
+  }
+
+  private static let segmentEpochAttribute = "org.scientific-workbench.job-segment-epochs"
+
+  private func setSegmentEpochs(_ epochs: Set<UUID>, on file: URL) {
+    let data = Data(epochs.map(\.uuidString).sorted().joined(separator: "\n").utf8)
+    data.withUnsafeBytes { bytes in
+      _ = setxattr(file.path, Self.segmentEpochAttribute, bytes.baseAddress, bytes.count, 0, XATTR_NOFOLLOW)
+    }
+  }
+
+  private func segmentWasWritten(_ file: URL, after epochs: Set<UUID>) -> Bool {
+    guard !epochs.isEmpty else { return true }
+    var bytes = [UInt8](repeating: 0, count: 8192)
+    let count = bytes.withUnsafeMutableBytes { buffer in
+      getxattr(file.path, Self.segmentEpochAttribute, buffer.baseAddress, buffer.count, 0, XATTR_NOFOLLOW)
+    }
+    guard count > 0, let text = String(bytes: bytes.prefix(count), encoding: .utf8) else { return false }
+    let marked = Set(text.split(separator: "\n").compactMap { UUID(uuidString: String($0)) })
+    return epochs.isSubset(of: marked)
   }
 
   private func generatedSegments(at url: URL) throws -> [URL] {
@@ -341,10 +392,13 @@ struct JobHistoryStore {
     index.segments.map { "\($0.key.uuidString)-\($0.value).json" }
   }
 
-  private func pruneSegments(at url: URL, referencedBy current: SegmentedIndex?, protecting protected: Set<String>?) {
+  private func pruneSegments(
+    at url: URL, referencedBy current: SegmentedIndex?, protecting protected: SegmentProtection?
+  ) {
     guard let protected, let files = try? generatedSegments(at: url) else { return }
-    let liveFiles = protected.union(current.map(segmentNames(in:)) ?? [])
+    let liveFiles = protected.referencedFiles.union(current.map(segmentNames(in:)) ?? [])
     for file in files where !liveFiles.contains(file.lastPathComponent) {
+      guard segmentWasWritten(file, after: protected.unreadableArchiveEpochs) else { continue }
       try? FileManager.default.removeItem(at: file)
     }
   }

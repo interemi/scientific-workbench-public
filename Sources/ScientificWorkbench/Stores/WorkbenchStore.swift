@@ -23,6 +23,8 @@ private actor InterruptedProcessOutputCapture {
 
 @MainActor
 final class WorkbenchStore: ObservableObject {
+  typealias JobHistoryRewrite = @Sendable (JobHistoryLoadResult, Data, URL) throws -> URL
+
   @Published var selectedSection: AppSection? = .agent
   @Published var settingsRecoverySection: SettingsRecoverySection?
   @Published var capabilities: [CapabilityEntry] = [] {
@@ -254,6 +256,7 @@ final class WorkbenchStore: ObservableObject {
   private let workflowSummaryService = WorkflowSummaryService()
   private let workflowExecutionCoordinator = WorkflowExecutionCoordinator()
   private let jobHistoryStore = JobHistoryStore()
+  private let rewriteJobHistory: JobHistoryRewrite
   private let agentStateStore = AgentStateStore()
   private let persistenceRecoveryArchive = PersistenceRecoveryArchive()
   private let setupChecklistService = SetupChecklistService()
@@ -310,9 +313,13 @@ final class WorkbenchStore: ObservableObject {
     isolatedPersistenceDirectory: URL? = nil,
     ollamaSetupService: OllamaSetupService? = nil,
     environmentCheckLifetime: Duration = .seconds(600),
-    environment: [String: String] = ProcessInfo.processInfo.environment
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    rewriteJobHistory: @escaping JobHistoryRewrite = { result, source, url in
+      try JobHistoryStore().rewriteRecovered(result, source: source, at: url)
+    }
   ) {
     self.defaults = defaults
+    self.rewriteJobHistory = rewriteJobHistory
     environmentSecretsForRedaction = ["OPENAI_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
       .compactMap { environment[$0] }
     self.cloudAIClient = cloudAIClient
@@ -3436,6 +3443,22 @@ final class WorkbenchStore: ObservableObject {
       .appendingPathComponent(".scientificworkbench", isDirectory: true)
   }
 
+  private struct JobHistorySnapshot {
+    let result: JobHistoryLoadResult?
+    let records: [JobRecord]
+    let deferCapture: Bool
+  }
+
+  nonisolated private static func readJobHistory(
+    at url: URL, secrets: [String], allowsDeferredCapture: Bool
+  ) throws -> JobHistorySnapshot {
+    let result = try JobHistoryStore().loadRecovering(from: url)
+    let jobs = result?.jobs ?? []
+    let deferCapture = allowsDeferredCapture && jobs.count > HistoryPage.pagingThreshold
+    let records = hydratedJobHistory(jobs, secrets: secrets, includingCapture: !deferCapture)
+    return JobHistorySnapshot(result: result, records: records, deferCapture: deferCapture)
+  }
+
   private func loadJobHistory(deferHydration: Bool = false) {
     guard outputRootReadIsAllowed else { return }
     let url = jobHistoryURL
@@ -3443,12 +3466,8 @@ final class WorkbenchStore: ObservableObject {
     if deferHydration {
       let revision = jobsRevision
       isRestoringJobHistory = true
-      let load: Task<(result: JobHistoryLoadResult, records: [JobRecord], deferCapture: Bool)?, Error>
-        = Task.detached(priority: .userInitiated) {
-        guard let result = try JobHistoryStore().loadRecovering(from: url) else { return nil }
-        let deferCapture = result.jobs.count > HistoryPage.pagingThreshold
-        return (result, Self.hydratedJobHistory(result.jobs, secrets: secrets, includingCapture: !deferCapture),
-                deferCapture)
+      let load = Task.detached(priority: .userInitiated) {
+        try Self.readJobHistory(at: url, secrets: secrets, allowsDeferredCapture: true)
       }
       jobHistoryRestore = Task { [weak self] in
         let outcome = await load.result
@@ -3459,23 +3478,30 @@ final class WorkbenchStore: ObservableObject {
         }
         guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
         do {
-          guard let (result, records, deferCapture) = try outcome.get() else { return }
-          if let source = result.recoverySource {
+          var snapshot = try outcome.get()
+          if let result = snapshot.result, let source = result.recoverySource {
             let rewrite: Result<URL, Error>
             do {
               try self.requireHistoryRecoveryWriteApproval(at: url)
+              let rewriteJobHistory = self.rewriteJobHistory
               rewrite = await Task.detached(priority: .userInitiated) {
-                Result { try JobHistoryStore().rewriteRecovered(result, source: source, at: url) }
+                Result { try rewriteJobHistory(result, source, url) }
               }.value
             } catch {
               rewrite = .failure(error)
             }
             guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
-            self.reportJobHistoryRewrite(rewrite, result: result)
+            if Self.historyChangedDuringRewrite(rewrite) {
+              snapshot = try await Task.detached(priority: .userInitiated) {
+                try Self.readJobHistory(at: url, secrets: secrets, allowsDeferredCapture: true)
+              }.value
+              guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
+              self.jobHistorySaveError = nil
+            } else {
+              self.reportJobHistoryRewrite(rewrite, result: result)
+            }
           }
-          self.installRestoredJobHistory(records, deferCapture: deferCapture)
-          self.reportUnavailableHistorySegments(result, at: url)
-          if !deferCapture { self.recordRestoredHistoryChanges(from: result.jobs, to: records, at: url) }
+          self.installJobHistorySnapshot(snapshot, at: url)
         } catch {
           guard self.jobHistoryURL == url, self.jobsRevision == revision else { return }
           self.handleJobHistoryLoadError(error, at: url)
@@ -3484,20 +3510,38 @@ final class WorkbenchStore: ObservableObject {
       return
     }
     do {
-      guard let result = try jobHistoryStore.loadRecovering(from: url) else { return }
-      if let source = result.recoverySource {
+      var snapshot = try Self.readJobHistory(at: url, secrets: secrets, allowsDeferredCapture: false)
+      if let result = snapshot.result, let source = result.recoverySource {
         let rewrite = Result {
           try requireHistoryRecoveryWriteApproval(at: url)
-          return try jobHistoryStore.rewriteRecovered(result, source: source, at: url)
+          return try rewriteJobHistory(result, source, url)
         }
-        reportJobHistoryRewrite(rewrite, result: result)
+        if Self.historyChangedDuringRewrite(rewrite) {
+          snapshot = try Self.readJobHistory(at: url, secrets: secrets, allowsDeferredCapture: false)
+          jobHistorySaveError = nil
+        } else {
+          reportJobHistoryRewrite(rewrite, result: result)
+        }
       }
-      let records = Self.hydratedJobHistory(result.jobs, secrets: secrets)
-      installRestoredJobHistory(records)
-      reportUnavailableHistorySegments(result, at: url)
-      recordRestoredHistoryChanges(from: result.jobs, to: records, at: url)
+      installJobHistorySnapshot(snapshot, at: url)
     } catch {
       handleJobHistoryLoadError(error, at: url)
+    }
+  }
+
+  private static func historyChangedDuringRewrite(_ rewrite: Result<URL, Error>) -> Bool {
+    if case .failure(let error) = rewrite, case .changedDuringRecovery? = error as? PersistenceStoreError {
+      return true
+    }
+    return false
+  }
+
+  private func installJobHistorySnapshot(_ snapshot: JobHistorySnapshot, at url: URL) {
+    installRestoredJobHistory(snapshot.records, deferCapture: snapshot.deferCapture)
+    reportUnavailableHistorySegments(snapshot.result, at: url)
+    restoredHistoryChanges = nil
+    if let result = snapshot.result, !snapshot.deferCapture {
+      recordRestoredHistoryChanges(from: result.jobs, to: snapshot.records, at: url)
     }
   }
 
@@ -3519,11 +3563,13 @@ final class WorkbenchStore: ObservableObject {
     }
   }
 
-  private func reportUnavailableHistorySegments(_ result: JobHistoryLoadResult, at url: URL) {
+  private func reportUnavailableHistorySegments(_ result: JobHistoryLoadResult?, at url: URL) {
+    guard let result, result.diagnostics.unavailableSegmentCount > 0 else {
+      unavailableJobHistoryNotice = nil
+      return
+    }
     let count = result.diagnostics.unavailableSegmentCount
-    unavailableJobHistoryNotice = count > 0
-      ? "Job history loaded \(result.jobs.count) records. \(count) unavailable segment(s) were kept in the index at \(url.path). Restore the segment files and reload Job History."
-      : nil
+    unavailableJobHistoryNotice = "Job history loaded \(result.jobs.count) records. \(count) unavailable segment(s) were kept in the index at \(url.path). Restore the segment files and reload Job History."
   }
 
   func waitForJobHistoryRestore() async {
@@ -3632,9 +3678,12 @@ final class WorkbenchStore: ObservableObject {
       return
     }
     do {
-      let archiveURL = try persistenceRecoveryArchive.preserveOriginal(at: url, reason: "corrupt")
-      try jobHistoryStore.persist(jobs: [], to: url)
-      installRestoredJobHistory([])
+      guard let archiveURL = try jobHistoryStore.recoverUnreadable(at: url) else {
+        let current = try Self.readJobHistory(at: url, secrets: configuredSecrets, allowsDeferredCapture: true)
+        installJobHistorySnapshot(current, at: url)
+        return
+      }
+      installJobHistorySnapshot(JobHistorySnapshot(result: nil, records: [], deferCapture: false), at: url)
       recordPersistenceRecovery(
         "Job history was unreadable. The exact original was preserved at \(archiveURL.path); Scientific Workbench started a clean schema-\(JobHistoryStore.currentVersion) history.",
         archiveURL: archiveURL
