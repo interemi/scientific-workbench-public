@@ -293,6 +293,7 @@ actor ProcessRunner {
     } catch {
       activeProcesses[processID] = nil
       let stopped = await stop(process)
+      reapDirectChildAfterReturn(process)
       await onProcessExit?()
       if archive != nil || onInterrupted != nil {
         let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
@@ -306,12 +307,15 @@ actor ProcessRunner {
 
     let finishedAt = Date()
     let wasCancelled = cancellationStates[processID] != nil
-    let processGroupStillRunning = cancellationStates[processID] == .escalationExhausted && process.groupIsAlive()
+    let escalationExhausted = cancellationStates[processID] == .escalationExhausted
+    let processGroupStillRunning = escalationExhausted && process.groupIsAlive()
+    let exitCode = process.terminationStatus ?? 1
+    if escalationExhausted { reapDirectChildAfterReturn(process) }
     activeProcesses[processID] = nil
     await onProcessExit?()
     let capture = await captureOutput(stdoutURL: stdoutURL, stderrURL: stderrURL, archive: archive)
     return ProcessResult(
-      exitCode: process.terminationStatus ?? 1,
+      exitCode: exitCode,
       stdout: capture.stdout.text,
       stderr: capture.stderr.text,
       startedAt: startedAt,
@@ -325,6 +329,20 @@ actor ProcessRunner {
       wasCancelled: wasCancelled,
       processGroupStillRunning: processGroupStillRunning
     )
+  }
+
+  private func reapDirectChildAfterReturn(_ process: any ProcessGroupControlling) {
+    guard process.terminationStatus == nil else { return }
+    // The job can finish before its direct child can be collected by waitpid.
+    Task(priority: .utility) { [self] in
+      await waitForDirectChild(process)
+    }
+  }
+
+  private func waitForDirectChild(_ process: any ProcessGroupControlling) async {
+    while (try? process.poll()) != false {
+      try? await Task.sleep(for: .milliseconds(250))
+    }
   }
 
   private func captureOutput(

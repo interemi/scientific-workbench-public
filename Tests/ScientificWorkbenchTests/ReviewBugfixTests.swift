@@ -151,6 +151,79 @@ extension ScientificWorkbenchTests {
 
   @Test
   @MainActor
+  func historyRecoveryReloadsTheIndexWhenAnotherWriterReplacesIt() async throws {
+    for deferred in [false, true] {
+      let root = try makeScenarioFixture(name: "history-recovery-conflict", files: [:])
+      defer { try? FileManager.default.removeItem(at: root) }
+      let index = root.appendingPathComponent(".scientificworkbench/jobs.json")
+      let interrupted = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("old").path)
+      var completed = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("new").path)
+      completed.status = .succeeded
+      let replacement = completed
+      try JobHistoryStore().persist(jobs: [interrupted], to: index)
+      let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Conflict-\(UUID())"))
+      defaults.set(root.path, forKey: "outputRootPath")
+      let store = WorkbenchStore(
+        loadSecrets: false, defaults: defaults, deferJobHistoryHydration: deferred,
+        rewriteJobHistory: { result, source, url in
+          let writer = JobHistoryStore()
+          try writer.persist(jobs: [replacement], to: url)
+          return try writer.rewriteRecovered(result, source: source, at: url)
+        }
+      )
+      await store.waitForJobHistoryRestore()
+      #expect(store.jobs.map(\.id) == [replacement.id])
+      #expect(store.selectedJobID == replacement.id)
+      #expect(store.jobHistorySaveError == nil)
+      #expect(store.lastPersistenceRecoveryArchivePath == nil)
+      #expect(try JobHistoryStore().load(from: index)?.map(\.id) == [replacement.id])
+    }
+  }
+
+  @Test
+  func unreadableHistoryRecoveryKeepsAnIndexReplacedByAnotherWriter() throws {
+    let root = try makeScenarioFixture(name: "unreadable-history-conflict", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let index = root.appendingPathComponent("jobs.json")
+    let history = JobHistoryStore()
+    try Data("{incomplete".utf8).write(to: index)
+    #expect(throws: PersistenceStoreError.invalidDocument("job history")) {
+      try history.loadRecovering(from: index)
+    }
+    var completed = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("job").path)
+    completed.status = .succeeded
+    try history.persist(jobs: [completed], to: index)
+    let replacement = try Data(contentsOf: index)
+    #expect(try history.recoverUnreadable(at: index) == nil)
+    #expect(try Data(contentsOf: index) == replacement)
+    #expect(try history.load(from: index)?.map(\.id) == [completed.id])
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("recovery").path))
+  }
+
+  @Test
+  @MainActor
+  func reloadingMissingHistoryClearsPreviouslyShownJobs() async throws {
+    let root = try makeScenarioFixture(name: "missing-history-reload", files: [:])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let index = root.appendingPathComponent(".scientificworkbench/jobs.json")
+    var job = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("job").path)
+    job.status = .succeeded
+    try JobHistoryStore().persist(jobs: [job], to: index)
+    let defaults = try #require(UserDefaults(suiteName: "Scientific-Workbench-Missing-History-\(UUID())"))
+    defaults.set(root.path, forKey: "outputRootPath")
+    let store = WorkbenchStore(loadSecrets: false, defaults: defaults)
+    #expect(store.selectedJobID == job.id)
+    try FileManager.default.moveItem(at: index, to: root.appendingPathComponent("held-index.json"))
+    store.reloadJobHistory()
+    await store.waitForJobHistoryRestore()
+    #expect(store.jobs.isEmpty)
+    #expect(store.selectedJobID == nil)
+    #expect(store.unavailableJobHistoryNotice == nil)
+    #expect(!FileManager.default.fileExists(atPath: index.path))
+  }
+
+  @Test
+  @MainActor
   func corruptHistoryBackupProtectsOldSegmentsWithoutBlockingLaterCleanup() throws {
     let root = try makeScenarioFixture(name: "corrupt-history-retention", files: [:])
     defer { try? FileManager.default.removeItem(at: root) }
@@ -160,10 +233,17 @@ extension ScientificWorkbenchTests {
     let history = JobHistoryStore(inlineByteLimit: 250)
     var first = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("first").path)
     first.status = .succeeded
-    try history.persist(jobs: [first], to: index)
+    var absent = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("absent").path)
+    absent.status = .succeeded
+    try history.persist(jobs: [first, absent], to: index)
     func segmentNames() throws -> Set<String> {
       try Set(FileManager.default.contentsOfDirectory(atPath: segments.path))
     }
+    let missingName = try #require(try segmentNames().first { $0.hasPrefix(absent.id.uuidString) })
+    let missing = segments.appendingPathComponent(missingName)
+    let held = root.appendingPathComponent("held-segment.json")
+    try FileManager.default.moveItem(at: missing, to: held)
+    let retainedBytes = try Data(contentsOf: held)
     let beforeCorruption = try segmentNames()
     let broken = Data("{incomplete index".utf8)
     try broken.write(to: index, options: .atomic)
@@ -174,19 +254,24 @@ extension ScientificWorkbenchTests {
     #expect(try Data(contentsOf: URL(fileURLWithPath: corruptArchive)) == broken)
     #expect(try segmentNames() == beforeCorruption)
 
+    try FileManager.default.copyItem(at: held, to: missing)
+    let historicalSegments = beforeCorruption.union([missingName])
     var later = JobRecord(capability: sampleCapability(), runDirectory: root.appendingPathComponent("next").path)
     later.status = .succeeded
     try history.upsert(later, at: index)
-    let referencedByValidArchive = try segmentNames().subtracting(beforeCorruption)
+    let referencedByValidArchive = try segmentNames().subtracting(historicalSegments)
     _ = try PersistenceRecoveryArchive().preserveOriginal(at: index, reason: "check")
     later.stdout = "Version two"
     try history.upsert(later, at: index)
-    let unreferencedNext = try segmentNames().subtracting(beforeCorruption.union(referencedByValidArchive))
+    let unreferencedNext = try segmentNames().subtracting(historicalSegments.union(referencedByValidArchive))
     later.stdout = "Version three"
     try history.upsert(later, at: index)
     let after = try segmentNames()
-    #expect(beforeCorruption.isSubset(of: after))
+    #expect(historicalSegments.isSubset(of: after))
+    #expect(try Data(contentsOf: missing) == retainedBytes)
+    #expect(referencedByValidArchive.count == 1)
     #expect(referencedByValidArchive.isSubset(of: after))
+    #expect(unreferencedNext.count == 1)
     #expect(unreferencedNext.isDisjoint(with: after))
     #expect(try history.load(from: index)?.first?.stdout == later.stdout)
     #expect(try Data(contentsOf: URL(fileURLWithPath: corruptArchive)) == broken)
@@ -228,11 +313,13 @@ extension ScientificWorkbenchTests {
     let launched = root.appendingPathComponent("launch")
     let exited = root.appendingPathComponent("exit")
     let clock = ReviewDeadlineClock()
+    let group = UnstoppableReviewGroup()
+    defer { group.exit() }
     let runner = ProcessRunner(defaultTimeoutSeconds: 1, deadlineClock: { clock.now() },
       makeGroup: { _, _, _, stdout, _ in
         try stdout.write(contentsOf: Data("partial output\n".utf8))
         try Data().write(to: launched, options: .withoutOverwriting)
-        return UnstoppableReviewGroup()
+        return group
       })
     let run = Task {
       try await runner.run(ProcessCommand(executable: "/unused", arguments: [], workingDirectory: root.path),
@@ -252,6 +339,13 @@ extension ScientificWorkbenchTests {
                                                   completion: .finished(result), secrets: [])
     #expect(job.status == .cancelled)
     #expect(job.message?.contains("still running") == true)
+    #expect(group.terminationStatus == nil)
+    group.exit()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while group.terminationStatus == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(group.terminationStatus == 0)
   }
 
   @Test
@@ -393,9 +487,21 @@ private actor ReviewInterruptedOutput {
   func snapshot() -> InterruptedProcessOutput? { output }
 }
 
-private final class UnstoppableReviewGroup: ProcessGroupControlling {
-  let terminationStatus: Int32? = nil
-  func poll() throws -> Bool { true }
-  func groupIsAlive() -> Bool { true }
+private final class UnstoppableReviewGroup: ProcessGroupControlling, @unchecked Sendable {
+  private let lock = NSLock()
+  private var exited = false
+  private var reaped = false
+
+  var terminationStatus: Int32? { lock.withLock { reaped ? 0 : nil } }
+
+  func poll() throws -> Bool {
+    lock.withLock {
+      reaped = exited
+      return !reaped
+    }
+  }
+
+  func exit() { lock.withLock { exited = true } }
+  func groupIsAlive() -> Bool { lock.withLock { !exited } }
   func signalGroup(_ signal: Int32) throws { throw CocoaError(.fileWriteNoPermission) }
 }
